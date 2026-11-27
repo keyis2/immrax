@@ -357,8 +357,19 @@ def reduce_cubic_monomials(i, j, k, coefficients, source_size):
     repeated = (i == j) | (j == k)
     target = np.where(i == j, k, i)
     weights = lambda *w: np.where(same, w[0], np.where(repeated, w[1], w[2])).astype(coefficients.dtype)
-    linear = jnp.zeros(coefficients.shape[:-1] + (source_size,), coefficients.dtype)
-    linear = linear.at[..., target].add(weights(.75, .5, 0.) * coefficients)
+    # DT2 G6: a repeated-index scatter-add accumulates through GPU atomics, so the order of these sums (and the low
+    # bits of near-cancelling coefficients) changed between runs. Gather each slot's terms from a static table in
+    # ascending term order, padded with an exact zero, and reduce along the minor axis. Same terms, same count.
+    counts = np.bincount(target, minlength=source_size) if target.size else np.zeros(source_size, int)
+    order = np.argsort(target, kind="stable")
+    table = np.full((source_size, max(int(counts.max(initial=0)), 1)), target.size, dtype=np.int32)
+    start = 0
+    for slot, n in enumerate(counts):
+        table[slot, :n] = order[start:start + n]
+        start += n
+    terms = weights(.75, .5, 0.) * coefficients
+    padded = jnp.concatenate((terms, jnp.zeros(terms.shape[:-1] + (1,), terms.dtype)), axis=-1)
+    linear = jnp.sum(padded[..., jnp.asarray(table)], axis=-1)
     radius = jnp.sum(jnp.abs(coefficients) * weights(.25, .5, 1.), axis=-1)
     return linear, radius
 

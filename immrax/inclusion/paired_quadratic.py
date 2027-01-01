@@ -23,7 +23,6 @@ from .quadratic_polynomial import (
     _value_axis,
     constant_quadratic,
     evaluate_quadratic,
-    normalized_quadratic_seed,
     quadratic_product,
     quadratic_range,
     quadratic_square,
@@ -203,11 +202,6 @@ def pair_from_interval(value: Interval, source_size) -> PairedQuadratic:
     valid = (value.lower <= value.upper) & jnp.isfinite(value.lower) & jnp.isfinite(value.upper)
     return PairedQuadratic(constant_quadratic(value.lower, source_size),
                            constant_quadratic(value.upper, source_size), valid)
-
-
-def normalized_pair_seed(lower, upper) -> PairedQuadratic:
-    polynomial = normalized_quadratic_seed(lower, upper)
-    return PairedQuadratic(polynomial, polynomial)
 
 
 def _finite(x: QuadraticPolynomial):

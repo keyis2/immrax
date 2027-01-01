@@ -8,7 +8,7 @@ from jax import lax
 import numpy as np
 
 import immrax as irx
-from immrax.inclusion import normalized_taylor_seed, taylor_range, tmif
+from immrax.inclusion.taylor import normalized_taylor_seed, taylor_range, tmif
 
 
 CORE_HALF_SIZE = jnp.asarray([0.4995, 0.4995, 0.4995])
@@ -106,20 +106,17 @@ def test_argmin_select_point_tie_jit_and_vmap():
     np.testing.assert_array_equal(compiled[1, 2:5], np.asarray([1.0, 0.0, 0.0]))
 
 
-def test_argmin_select_natural_affine_taylor_and_sample_containment():
+def test_argmin_select_natural_taylor_and_sample_containment():
     lower, upper = CENTER - RADIUS, CENTER + RADIUS
     box = irx.interval(lower, upper)
     natural = irx.natif(_candidate_selected_outputs)(box)
-    affine = irx.affif(
-        _candidate_selected_outputs, return_type="affine"
-    )(box)
     taylor = tmif(_candidate_selected_outputs)(
         normalized_taylor_seed(lower, upper)
     )
     taylor_bounds = taylor_range(taylor)
     expected_lower, expected_upper = _expected_bounds()
 
-    for bounds in (natural, affine.concretize(), taylor_bounds):
+    for bounds in (natural, taylor_bounds):
         np.testing.assert_allclose(bounds.lower, expected_lower, atol=1e-7)
         np.testing.assert_allclose(bounds.upper, expected_upper, atol=1e-7)
 
@@ -127,7 +124,7 @@ def test_argmin_select_natural_affine_taylor_and_sample_containment():
     sources = jnp.asarray(list(itertools.product(source_axis, repeat=3)))
     points = CENTER + sources * RADIUS
     samples = jax.jit(jax.vmap(_candidate_selected_outputs))(points)
-    for bounds in (natural, affine.concretize(), taylor_bounds):
+    for bounds in (natural, taylor_bounds):
         assert np.all(np.asarray(samples) >= np.asarray(bounds.lower) - 1e-7)
         assert np.all(np.asarray(samples) <= np.asarray(bounds.upper) + 1e-7)
 
@@ -148,19 +145,15 @@ def test_argmin_select_inclusion_jit_and_vmap_preserve_atom():
         return jax.vmap(_candidate_selected_outputs)(flat.reshape((2, 3)))
 
     natural_transform = irx.natif(batched)
-    affine_transform = irx.affif(batched, return_type="affine")
     taylor_transform = tmif(batched)
 
     natural = jax.jit(
         lambda lo, hi: natural_transform(irx.interval(lo, hi))
     )(lower, upper)
-    affine = jax.jit(
-        lambda lo, hi: affine_transform(irx.interval(lo, hi))
-    )(lower, upper)
     taylor = jax.jit(
         lambda lo, hi: taylor_transform(normalized_taylor_seed(lo, hi))
     )(lower, upper)
 
-    for bounds in (natural, affine.concretize(), taylor_range(taylor)):
+    for bounds in (natural, taylor_range(taylor)):
         assert bounds.shape == (2, 8)
         assert np.all(np.asarray(bounds.lower) <= np.asarray(bounds.upper))

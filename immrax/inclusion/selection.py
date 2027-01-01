@@ -12,7 +12,6 @@ import jax
 import jax.numpy as jnp
 from jax.interpreters import batching
 
-from .affine import AffineBound, constant_affine_bound
 from .custom_if import custom_if
 from .interval import Interval, interval
 from .nif import _argminmax_candidate_mask
@@ -67,10 +66,6 @@ def _score_candidate_mask(scores):
         bounds = taylor_range(scores)
         return _argminmax_candidate_mask(
             bounds.lower, bounds.upper, axis=-1, is_min=True
-        )
-    if isinstance(scores, AffineBound):
-        return _argminmax_candidate_mask(
-            scores.lower, scores.upper, axis=-1, is_min=True
         )
     if isinstance(scores, Interval):
         return _argminmax_candidate_mask(
@@ -136,101 +131,6 @@ def _argmin_select_interval(scores, candidates):
         jnp.where(mask, candidates.upper, -jnp.inf), axis=candidate_axis
     )
     return Interval(lower, upper)
-
-
-def _affine_interval(lower, upper, like):
-    lower, upper = jnp.broadcast_arrays(lower, upper)
-    zeros = jnp.zeros(
-        lower.shape + (like.input_size,),
-        dtype=jnp.result_type(lower, upper, float),
-    )
-    return AffineBound(
-        zeros,
-        lower,
-        zeros,
-        upper,
-        like.domain_lower,
-        like.domain_upper,
-    )
-
-
-def _promote_affine(value, like):
-    if isinstance(value, AffineBound):
-        return value
-    if isinstance(value, Interval):
-        return _affine_interval(value.lower, value.upper, like)
-    return constant_affine_bound(
-        value, like.domain_lower, like.domain_upper
-    )
-
-
-def _affine_plane_minimum(coeff, bias, domain_lower, domain_upper):
-    return jnp.sum(
-        jnp.where(
-            coeff >= 0.0,
-            coeff * domain_lower,
-            coeff * domain_upper,
-        ),
-        axis=-1,
-    ) + bias
-
-
-def _affine_plane_maximum(coeff, bias, domain_lower, domain_upper):
-    return jnp.sum(
-        jnp.where(
-            coeff >= 0.0,
-            coeff * domain_upper,
-            coeff * domain_lower,
-        ),
-        axis=-1,
-    ) + bias
-
-
-@argmin_select.defaif
-def _argmin_select_affine(scores, candidates):
-    _validate_shapes(scores, candidates)
-    like = candidates if isinstance(candidates, AffineBound) else scores
-    if not isinstance(like, AffineBound):
-        return _argmin_select_interval(scores, candidates)
-    candidates = _promote_affine(candidates, like)
-    candidate_axis = scores.ndim - 1
-    mask = _score_candidate_mask(scores)
-    lower_coeff = _common_feasible(
-        candidates.lower_coeff, mask, candidate_axis
-    )
-    upper_coeff = _common_feasible(
-        candidates.upper_coeff, mask, candidate_axis
-    )
-
-    lower_difference = _affine_plane_minimum(
-        candidates.lower_coeff - jnp.expand_dims(lower_coeff, candidate_axis),
-        candidates.lower_bias,
-        candidates.domain_lower,
-        candidates.domain_upper,
-    )
-    upper_difference = _affine_plane_maximum(
-        candidates.upper_coeff - jnp.expand_dims(upper_coeff, candidate_axis),
-        candidates.upper_bias,
-        candidates.domain_lower,
-        candidates.domain_upper,
-    )
-    value_mask = _expanded_mask(mask, lower_difference.ndim)
-    lower_shift = jnp.min(
-        jnp.where(value_mask, lower_difference, jnp.inf),
-        axis=candidate_axis,
-    )
-    upper_shift = jnp.max(
-        jnp.where(value_mask, upper_difference, -jnp.inf),
-        axis=candidate_axis,
-    )
-    return AffineBound(
-        lower_coeff,
-        lower_shift,
-        upper_coeff,
-        upper_shift,
-        candidates.domain_lower,
-        candidates.domain_upper,
-    )
 
 
 def _promote_taylor(value, like):

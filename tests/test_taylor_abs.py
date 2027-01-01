@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.taylor_helpers import evaluate_polynomial
 from immrax.inclusion.interval import Interval
 from immrax.inclusion.taylor import (
     TaylorModel,
@@ -20,7 +21,6 @@ from immrax.inclusion.taylor import (
     _max_or_min,
     _neg,
     _reduce_sum,
-    evaluate_polynomial,
     taylor_inclusion_registry,
     taylor_range,
     tmif,

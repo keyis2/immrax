@@ -240,3 +240,19 @@ def test_natif_argmin_axis_indexing_uses_per_output_candidates():
 
     assert jnp.array_equal(result.lower, jnp.array([1.0, 100.0]))
     assert jnp.array_equal(result.upper, jnp.array([9.0, 100.0]))
+
+
+def test_natif_custom_if_behavior_is_unchanged():
+    @irx.custom_if
+    def atom(x):
+        return x
+
+    @atom.defif
+    def atom_interval(x):
+        return irx.interval(x.lower - 1.0, x.upper + 1.0)
+
+    box = irx.interval(jnp.array([0.0]), jnp.array([2.0]))
+    result = irx.natif(atom)(box)
+
+    assert jnp.allclose(result.lower, jnp.array([-1.0]))
+    assert jnp.allclose(result.upper, jnp.array([3.0]))

@@ -3,8 +3,8 @@ index 26fc926..ee9a76b 100644
 --- a/immrax/inclusion/nif.py
 +++ b/immrax/inclusion/nif.py
 @@ -385,88 +385,70 @@ def _inclusion_gather_p(operand, start_indices, **kwargs):
- 
- 
+
+
  def _inclusion_scatter_p(operand, scatter_indices, updates, **kwargs):
 -    """Propagate retained finite index choices through replacement scatter."""
 -    operand = interval(operand)
@@ -152,8 +152,8 @@ index 26fc926..ee9a76b 100644
 +    ):
 +        raise NotImplementedError("scatter-add needs nonoverlapping floating updates")
 +    return _make_inclusion_passthrough_p(primitive)(operand, indices, updates, **kwargs)
- 
- 
+
+
  # We would like to passthrough array operations like reshaping, slicing, etc.
 @@ -477,9 +459,9 @@ _add_passthrough_to_registry(lax.split_p)
  _add_passthrough_to_registry(lax.squeeze_p)

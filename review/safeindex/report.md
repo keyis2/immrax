@@ -1,29 +1,69 @@
 # Conservative index rules for 73c604b
 
-## Plan and boundary
+**The CPU run missed 0 of 1,196 checked outcomes across 26 boxes.** Of 28 boxes,
+26 were checked, one refused (uncertain scatter-add, 3 inputs) and one
+unsupported (unregistered scatter-multiply, 4 inputs). The denominator
+includes 1,195 executed outputs plus one extra legal winner for a repeated
+write. No declined box counts as a success. This is finite regression
+evidence only. It gives no real-arithmetic or whole-model guarantee.
 
-1. Patch only natural inclusion rules in `immrax/inclusion/nif.py` and focused tests.
-   In this base, raw Jaxpr operands are fixed per execution. Argmin/max
-   produces point labels per live slot (first winner on ties), but each
-   reduced row can have a different winner. Keep joint scenarios only for
-   a single winner. Broadcast preserves points. Add with a box, undecided
-   select, or reading an interval table can turn a slot into a range.
-   Cast currently binds just the public endpoints and loses slots, as do
-   reshape/concatenate and the two-leaf Interval pytree across transforms.
-   Neither source identity nor absent metadata proves equality.
-2. Bound integer casts and offset overflow before the consumer. At gather
-   and dynamic slice, use actual JAX binds for fixed indices, check whole
-   addresses before relying on points and use a data hull for uncertainty.
-   Account for fill or decline. Never infer a row mask from output shape.
-3. Deliver replacement scatter separately. Cover untouched cells and
-   every collision winner, declining unproved arithmetic updates. Keep
-   fixed operations precise. No loop, staging, or floating arithmetic changes.
-4. Add standalone interpreted regressions, prove the rules and state
-   assumptions. Invalid JAX promises, nonfinite fills for uncertain reads,
-   unsupported update computations and upstream unsound arithmetic are
-   outside the target.
-5. Apply the patches in a clean private checkout, run CPU enumeration
-   without the proposed overrides and time a fixed contact case.
+## Apply and test
+
+In a clean checkout at `73c604b`, set `P` to this branch's
+`review/safeindex` directory, then run
+
+```sh
+git apply --check "$P/reads.patch" "$P/scatter.patch" "$P/tests.patch"
+git apply "$P/reads.patch" "$P/scatter.patch" "$P/tests.patch"
+JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 python -m pytest -q tests/test_safeindex.py tests/test_argmin_selection.py tests/test_inclusion.py
+```
+
+Each patch passed its own base check. The combined application in a
+private checkout passed the staged whitespace check and matched the
+tested tree. Only `immrax/inclusion/nif.py` (+119/−80 reads and casts,
++67/−85 scatter, net +21) and `tests/test_safeindex.py` (+99) change.
+Total +285/−165. No loop, staging, dependency, API or evidence edits.
+
+## CPU checks
+
+* Python 3.12, JAX/jaxlib 0.8.1, Equinox 0.13.2, NumPy 2.3.2.
+  The three modules above passed 34 tests in 33.62 s. The focused file
+  also passed all 10 tests with x64 off in 6.77 s. The private test
+  environment used the declared JAX version despite the legacy linrax
+  pin. Optional neural components were unavailable.
+* Independent enumeration took 15.72 process CPU seconds with x64 on.
+  From a private commit of the applied tree, import the unchanged
+  `review/indices/check.py` as `c` with its directory on the import path.
+  Use the following calls. The function flag enables the refusal and
+  precision assertions. The CLI's `--corrected` would install other rules
+  and was **not** used. The i64 → i32 conversion before scatter was
+  also checked in the traced place program.
+
+```python
+nif = c.load("HEAD")
+cases = c.ex.cases + [(c.ex.multiply, c.ex.scores)]
+counts = [c.check(nif, *case, corrected=True) for case in cases]
+```
+
+* Fixed-face contact, CPU x64. Use the raw-selected contact calculation
+  in `tests/test_argmin_selection.py` with raw int32 axis 0 in place of
+  face selection. Read the coordinate and sign, set the unit normal and
+  project onto the signed half-size 0.5. On the box
+  [(.39,.19,.045), (.41,.21,.055)] both versions gave exactly
+  [(.39,1,1,0,0,.5,.19,.045), (.41,1,1,0,0,.5,.21,.055)].
+  First synchronized natif call including compilation was 106.25 ms
+  base and 168.01 ms patched. Warm median per call over seven blocks
+  of 1,000 synchronized calls was 10.41 µs base and 12.28 µs patched.
+  These are single-session timings including dispatch.
+
+## Production boundary
+
+In the base interpreter, raw Jaxpr addresses are fixed per execution.
+Argmin/max labels start as points. An interval offset, undecided select
+or interval-valued lookup can introduce width inside a slot. The old
+read used only the lower address, scatter paired endpoints with different
+addresses, and integer conversion could wrap and erase slots. Source
+identity alone proves neither a point nor a joint row choice.
 
 ## Why the rules enclose
 
@@ -95,3 +135,16 @@ The two production patches can be applied separately. Each assumes
 its inputs are already sound. In particular scatter alone cannot recover
 values excluded by an earlier cast, and reads alone leave the original
 scatter risks. The combined tests require both.
+
+## Limits
+
+Uncertain reads from empty data, nonfinite or missing fills and unknown
+uncertain gather modes are refused. The point test is dynamic, so these
+static refusals include singleton Interval indices. Fixed raw operations
+still require defined finite results. Broad hulls can include unreachable
+cells or values. Slot work grows with the candidate count. Invalid JAX
+promises, malformed masks, earlier losses in other arithmetic (including
+subtraction or multiplication overflow), general integer select, predicate
+hints and control flow remain outside the proof. Equations without any
+Interval input bypass this interpreter's rules, including all-raw duplicate
+writes. Reject failures and validate upstream enclosures before certification.

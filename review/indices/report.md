@@ -1,148 +1,103 @@
-# Discrete index enclosure review
+# Are all destinations enclosed?
 
-**Block.** On bad2e4b, run `python review/indices/check.py` with JAX 0.8.1,
-Equinox 0.13.2 and jaxtyping. It uses the selected revision's real interval
-and public jitted natif via git show, skipping unrelated package imports.
-All inputs are in-box. For scores in {0,1}² and integer k in [127,129],
-int8(argmin(scores)+k) misses 3/12 points ([-128,-126] vs [-128,127]).
-For k in [0,2], writing 1 to that sum in four zeros misses 7/12
-(upper [0,0,1,1] vs [1,1,1,1]). Both occurrences use x64.
+**No. Block verification use.** Even ordered, finite output can exclude a
+concrete execution. The fork missed 84 of 1,198 concrete CPU outputs. The latest candidate
+missed 43. Both also exclude a legal repeated-write outcome. The proposal
+covered 1,195 CPU outputs and both winners, declining scatter-add and
+leaving scatter-multiply unsupported. See [per-box results and domains](results.md).
 
-## Required invariant
+| Run | Git commit | Missed / checked | Failing boxes | Refusals | CPU s |
+|---|---|---:|---:|---:|---:|
+| Reference | `e8b387f00811f559c276129784816af7800526f4` | 1150/1199 | 20 | 1 | 14.322 |
+| Immediate parent | `c7e7cb631050bda1edcb06b47d7b7f4e455ca6f2` | 1150/1199 | 20 | 1 | 11.901 |
+| Cast commit | `ef0eb0bb6faf16946722dc80e025ab5b61bc9ee9` | 85/1199 | 22 | 1 | 15.008 |
+| Fork | `bad2e4b8dea80829f2a7540b314bf71d44407f2e` | 85/1199 | 22 | 1 | 15.790 |
+| Latest | `b3df6cd736d74fdab583c87b74ebcc68369287f0` | 44/1199 | 13 | 1 | 12.401 |
+| Fork + rules | `bad2e4b8dea80829f2a7540b314bf71d44407f2e` | 0/1196 | 0 | 2 | 14.493 |
 
-For each execution and output coordinate some active choice must bound its
-value. Zipping several operands additionally requires a common witnessing
-choice for every value used together. Replacing a range by a point requires
-equality of its endpoints. A source token alone proves neither property.
+CPU seconds include tracing and enumeration. Counts include the extra
+legal winner and exclude refusals.
 
-All builders in immrax/inclusion/nif.py (bad2e4b lines) follow below.
-The relevant cast change in ef0eb0b vs e8b387f is at ef0eb0b:900–915.
-The previous rule cast public endpoints and dropped choices. The added test
-uses samples from -eye outside [0,1]³ and exercises only point choices.
+For the fork, run `python review/indices/check.py bad2e4b` and repeat with
+`--corrected`. Supply any listed SHA for a standalone comparison.
 
-* 210–279 argmin/max emits point labels, ties favor earlier entries
-  (strict against earlier, weak against later, NaN endpoint enables all).
-  One object labels even a batch of independent reductions.
-* 290–307 broadcast preserves whatever it gets. 198–207 lifts ordinary
-  intervals unchanged across choices. 601–636 add intersects matching masks
-  and sums endpoints, so even choice 0 can become [127,129]. This requires
-  no arithmetic overflow. Different sources drop choices. Sub, neg, mul
-  (644–699) generally lose choices. Integer endpoint arithmetic can itself
-  wrap before conversion.
-* 310–348 dynamic slice and 351–385 gather read only lower choice indices,
-  both operand endpoints. Thus an interval table returns ranges, and a
-  range address already loses reads. Other starts can be fixed at lower,
-  or missing/multiple choices lead to endpoint passthrough. Gather reduces
-  the vector mask then broadcasts, which need not track the output axes.
-* 718–791 ordered comparisons can give [False,True] per choice. Equality,
-  boolean ops and bool casts lose choices (794–848). True-domain/source
-  attributes are separate predicate hints for multiplication, not choices.
-  870–921 two-case boolean select keeps a common source, intersects masks
-  and hulls branches when undecided. Different sources or general select
-  lose choices. Even constant branches can give a range.
-* 831–848 integer cast maps both choice endpoints, preserving mask and
-  token but neither proving singleton nor handling wrap. 168–195 hulls
-  lowers and uppers separately, skipping inactive slots and defaulting to
-  slot zero if none active. Reversed bounds can survive or hide inside
-  a plausible hull.
-* 388–470 replacement scatter writes lower data at lower indices and upper
-  data at upper indices. A location can be written in just one run or
-  neither. Even fixed addresses leave ranges from operands or updates.
-  Unrelated data are lifted from their public hulls. All components' masks
-  are intersected, which wrongly assumes globally synchronized choices.
-  Missing index metadata falls through to endpoint writes.
+## Three witnesses
 
-## Differential examples
+* For binary scores s and k in {0,1,2}, write 1 to argmin(s)+k in four
+  zeros. X64 traces i64 argmin → add → lt/add/select_n for negatives →
+  i32 cast → broadcast → scatter. The check asserts the implicit cast.
+  Choice 0 has address [0,2], choice 1 has [1,3]. Lower writes at 0,1
+  and upper at 2,3 yield upper [0,0,1,1]. Seven of twelve outputs escape.
+  Near 2³², drop mode still writes cell zero after the actual i32 cast.
+* With k in [0,256], an explicit uint8 cast maps **both** ends of
+  [i,i+256] to i. Cell 2 looks unreachable but four inputs write it.
+  Distinct point choices that collide are safe if both updates survive
+  (`cast_collision`). Repeated simultaneous writes are different. Either
+  writer can win, even at a fixed address. CPU chose 2 in `repeated`.
+* In `select_wrap` the original hull [-128,383] happened to cast to the
+  full int8 range. With ef0eb0b choice 0 casts [127,128] to [127,-128].
+  Selecting that choice or zero using the same argmin now yields [0,0],
+  missing 10/16. No invalid indices or overflow in addition
+  are needed. See also `wrap` with k in [127,129], an inherited miss.
 
-`examples.py` supplies complete domains. With x64, the Jaxpr of place
-contains i64 argmin → add → lt/add/select_n (negative normalization) →
-i32 conversion → broadcast → scatter. The check asserts the implicit cast.
-Both e8b387f and ef0eb0b's immediate parent c7e7cb6 give the same counts
-on the first 13 boxes. ef0eb0b and bad2e4b agree.
+## What a scenario guarantees
 
-* New misses: select_wrap, read and rows. In select_wrap the old public
-  hull [-128,383] casts fortuitously to the full int8 range. Retained
-  choice 0 casts [127,128] to [127,-128]. A second select on the same
-  index takes that reversed pair or zero. Its hull [0,0] misses 10/16.
-  In read, even a lossless cast lets dynamic slice read only 0 and 1,
-  missing 2. In rows the two argmins are fixed to [0,1], yet the mask
-  intersection is empty. The fallback writes scenario [0,0].
-* Improvements: point_wrap crosses the signed boundary with exact choices
-  and point_place needs the interior destination. Both now enclose 8/8.
-  cast_collision also passes. Mutually exclusive indices 0 and 256
-  become the same byte, but both correlated updates must survive.
-* Inherited: wrap, place, table, bare, bool_cast and offset_overflow.
-  The second place uses explicit drop semantics. The implicit conversion
-  turns 2^32 into destination zero, missed even with ordered output.
-  Gather of an interval table can hand [127,128] to cast. Plain [255,257]
-  wraps to uint8 even without choices. Both ends of [-1,1] are true but
-  zero is false. Adding one to int8 [126,127] overflows before any later cast.
-* Unsupported is separate. A floating index is invalid JAX input.
-  A valid scatter-multiply has no natif rule. Neither establishes a returned
-  wrong bound. No claims here depend on an out-of-bounds promise.
+Every concrete value needs a live enclosing slot. Zipping operands needs
+one common witness for all coordinates consumed together. Neither a point
+nor that common witness follows from source identity. Lines below are in
+`immrax/inclusion/nif.py` on bad2e4b, covering all builders.
 
-## Integration proposal and proof
+* 168–207 hull lower and upper separately, skip masked slots and fall back
+  to slot zero on an empty mask. Plain intervals lift unchanged.
+  210–279 extrema start as points (strict against earlier competitors,
+  weak against later, all live on NaN endpoints). A batch shares one token
+  despite independent winners. 290–307 broadcast preserves slots.
+* 601–641 add sums endpoints and intersects matching masks. A plain
+  offset introduces width. Different sources drop choices (`two_sources`).
+  Two broadcasts of the same vector can mix rows (`cross`). Sub, neg and
+  mul generally lose choices (644–699). Arithmetic can itself wrap.
+* 310–385 slice/gather use lower choice addresses for both data endpoints.
+  A range loses reads (`read`, `gathered_index`), an interval table creates
+  ranges (`table`). Other starts may be fixed at lower or use endpoint
+  fallback. Gather can broadcast row masks onto columns (`gather_rows`).
+* 718–829 ordered comparisons may yield [False,True]. Equality, logical
+  ops and bool casts drop choices. True-domain and source IDs separately
+  inform multiplication. 870–921 boolean select intersects matching masks,
+  hulls undecided branches and drops mixed sources. General select loses
+  choices. 831–848 casts integer slot endpoints without proving order.
+* 388–470 scatter pairs each bound with its own address. Even fixed
+  destinations can produce ranges from updates or base (`scatter_index`).
+  Unrelated data reuse public hulls (`unrelated`). Intersecting every
+  position’s mask loses independent writes even with partial overlap
+  (`rows`). Fixed winners [0,1] leave no common slot, so slot zero writes
+  [0,0]. Without metadata, endpoint fallback misses choices after
+  predicate casts, concatenation or independent add. Reduction scatter
+  uses separate passthrough rules (481–483).
 
-`python review/indices/check.py bad2e4b --corrected` injects only into
-the isolated interpreter. `correction.rules(nif)` returns primitive
-overrides. The conversion itself is `cast_bounds` plus its wrapper.
-No data-dependent Python branch or host extraction occurs in the rules.
+## Proposed correction and proof
 
-* For each active slot (or the public box), cast a singleton exactly,
-  even outside destination range. Otherwise cast endpoints only as a
-  bound when the entire input is representable. Else return the full
-  destination range. Static dtype comparisons keep thresholds expressible.
-  Hull after masking, retaining the source. Integer to bool checks zero.
-  For equal-typed addition, a wrapped endpoint moves opposite the addend's
-  sign. If neither extreme wraps the mathematical sum fits throughout.
-  If one wraps, keep exact point sums, otherwise widen.
-* A scalar source witnesses all uses of that label. Forget batched sources
-  before independent positions can be zipped. For interval addresses read
-  the hull of all table cells (and any finite fill), losing precision but
-  covering every lookup. Keep fixed reads. No assumed index monotonicity.
-* For each flat destination a real write must pass the masked membership
-  test. A write whose every live alternative is exactly that destination
-  guarantees overwrite. Otherwise include old data as well. Union all
-  possible winning updates using public hulls regardless of token, so
-  overlap, drop and arbitrary conflict order are safe. Other layouts/modes
-  use old data and every update everywhere. No write result claims a new
-  correlation. Reduction scatters explicitly decline.
+`correction.rules(nif)` returns isolated overrides. For each active integer
+slot, or a plain interval, cast singletons exactly. A wholly representable
+range preserves order. Otherwise use the full destination dtype (20–61).
+Integer to bool checks zero. For same-dtype add, endpoint wrap moves
+opposite the addend's sign. If both extremes fit so do all intermediate
+sums. Otherwise widen except for exact point sums (33–40, 63–75).
 
-These are local guarantees on valid input enclosures, not a general
-soundness result for natif. Widening an address alone would still feed
-endpoint-only consumers. That is why the proposal includes consumers.
+Forget batched tokens before rows can be zipped. Bound uncertain reads by
+all data and any finite fill (77–94). For flat replacement, include every
+update whose live ranges contain the cell. Keep old data unless some write
+always targets it. This covers every possible winner, including drops and
+conflicts. Other layouts/modes include old data and every update everywhere
+(96–129). No correlation is claimed on return. Reduction scatter declines.
+This trades precision and space for containment. A cast fix alone leaves
+the consumers unsound.
 
-## Write contract
-
-* hidden makes each arm's [i,i+256] look like the single byte i.
-  Yet address 2 is reachable on four inputs. Equality after conversion
-  cannot certify an earlier cast. In scatter_index a first replacement
-  writes [1,2] and creates the next uncertain addresses.
-* inactive has only winners 0 and 2. Even after widening updates the
-  middle cell must stay zero in the focused proposal. unrelated exercises
-  independent operand/update data, where public-hull reuse works.
-  two_sources loses address metadata at add, predicate at bool conversion,
-  diagonal at concatenate. no_source starts without it.
-* In rows, masks can overlap without being equal. One fixed 0 and one
-  free row admit [0,1] even though only scenario 0 is jointly active.
-  cross shows the same error before scatter via two broadcast directions.
-  gather_rows broadcasts the mask onto columns instead of rows.
-* repeated is one input with two legal final values at cell 0. CPU chose
-  2. The additional -1 is a portability check, not an observed CPU miss.
-  Point addresses do not imply unique writers. Addition accumulates,
-  so the replacement proof cannot justify reduction.
-
-Downstream on the unpatched path must establish valid ordered input and
-intermediate bounds, one globally consistent scalar witness (including
-any reused updates), nonempty aligned masks, point addresses per live
-choice, fixed addresses if metadata is absent, and full coverage of
-conversions, normalization and arithmetic with no unproved overflow.
-Check index modes, in-bounds promises and sorted/unique promises.
-Require disjoint replacement writes or a proven common winner/value.
-Exclude unsupported reductions and unverified control flow, NaNs and
-unsupported dtype conversions. The proposed scope assumes valid public
-hulls and masks on entry, standard equal-dtype integer add, ordered real
-or integer data, nonempty read tables and ordinary JAX index sizes. It
-does not repair prior losses in other arithmetic, predicate hints,
-general integer select or arbitrary transformations. Never accept refusal,
-empty feasibility or invalid bounds as a certificate.
+**Downstream contract.** Require sound ordered input and intermediate bounds,
+nonempty aligned masks, valid shapes/dtypes and index promises, defined
+finite values and proved arithmetic. On the unpatched path also require a
+single joint witness, point addresses in every live slot (fixed if metadata
+is lost), safe conversions and normalization, correct mask layout and
+disjoint writes or identical winning values. Reject refusals. The proposed
+rules assume ordinary JAX index sizes, nonempty read tables and valid
+incoming hulls. They cannot recover earlier losses in other arithmetic,
+predicate hints, general integer select or control flow.

@@ -15,16 +15,19 @@ index bf437f8..2d8714b 100644
      "tmif",
 diff --git a/immrax/inclusion/_jaxpr.py b/immrax/inclusion/_jaxpr.py
 new file mode 100644
-index 0000000..bd03ddd
+index 0000000..d6df15b
 --- /dev/null
 +++ b/immrax/inclusion/_jaxpr.py
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,188 @@
 +"""Control flow shared by the inclusion interpreters."""
++
++from collections import Counter
++from functools import partial
 +
 +import jax
 +import jax.numpy as jnp
 +from jax import lax
-+from jax.extend.core import ClosedJaxpr, Literal
++from jax.extend.core import ClosedJaxpr, Literal, primitives
 +
 +from .interval import Interval, interval
 +
@@ -88,6 +91,31 @@ index 0000000..bd03ddd
 +    return False
 +
 +
++def repeated_calls(equations, evaluate, registry, defaults):
++    """Only cache a trace within this interpretation. Never cache results."""
++    bodies = Counter(e.params["jaxpr"] for e in equations
++                     if e.primitive is primitives.jit_p and not e.effects
++                     and isinstance(e.params.get("jaxpr"), ClosedJaxpr))
++    if not bodies or not trusted(registry, defaults):
++        return {}
++    return {
++        body: jax.jit(partial(evaluate, body.jaxpr, body.consts))
++        for body, count in bodies.items()
++        if count > 1 and stageable(body.jaxpr) and all(map(plain, body.consts))
++    }
++
++
++def reusable(calls, equation, inputs, registry, defaults):
++    """Leave eager evaluation and operands with side information alone."""
++    if (not calls or equation.primitive is not primitives.jit_p or equation.effects
++            or (call := calls.get(equation.params["jaxpr"])) is None):
++        return None
++    if (trusted(registry, defaults) and all(map(plain, inputs))
++            and any(isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(inputs))):
++        return call
++    return None
++
++
 +def _join(column, tail, reverse):
 +    """Choose the representation over the whole column, including the time axis of tail."""
 +    from .paired_quadratic import PairedQuadratic, constant_pair
@@ -128,7 +156,7 @@ index 0000000..bd03ddd
 +
 +
 +def scan(evaluate, registry, defaults, *args, jaxpr, length, num_consts, num_carry,
-+         reverse=False, **_):
++         reverse=False, preserve_aliases=False, **_):
 +    """Interpret changing states directly and roll only a stable pure suffix."""
 +    program, closed = unpack(jaxpr)
 +    split = num_consts + num_carry
@@ -153,6 +181,12 @@ index 0000000..bd03ddd
 +
 +    roll = (trusted(registry, defaults) and stageable(program)
 +            and not jax.config.jax_disable_jit and all(map(plain, (*closed, *args))))
++    if roll and preserve_aliases:
++        # A predicate outside the scan can refer to these exact endpoints.
++        # Rebuilding a forwarded or duplicated carry would break that link.
++        outputs = [v for v in program.outvars[:num_carry] if not isinstance(v, Literal)]
++        inputs = set(program.constvars) | set(program.invars)
++        roll = len(set(outputs)) == len(outputs) and inputs.isdisjoint(outputs)
 +    prefix = []
 +    tail = None
 +    for i in range(length):
@@ -174,7 +208,7 @@ index 0000000..bd03ddd
 +    return [*carry, *(_join(column, None if tail is None else tail[k], reverse)
 +                      for k, column in enumerate(zip(*prefix, strict=True)))]
 diff --git a/immrax/inclusion/nif.py b/immrax/inclusion/nif.py
-index 26fc926..167e1dd 100644
+index 26fc926..375cac8 100644
 --- a/immrax/inclusion/nif.py
 +++ b/immrax/inclusion/nif.py
 @@ -20,6 +20,8 @@ from jax._src.util import safe_map
@@ -186,7 +220,7 @@ index 26fc926..167e1dd 100644
  # TODO: import only necessary things
  from immrax.inclusion.interval import Interval, interval
  from functools import partial
-@@ -501,85 +503,18 @@ inclusion_registry[lax.gather_p] = _inclusion_gather_p
+@@ -501,85 +503,19 @@ inclusion_registry[lax.gather_p] = _inclusion_gather_p
  inclusion_registry[lax.scatter_p] = _inclusion_scatter_p
 
  def _inclusion_pjit_p(*args, **bind_params) -> Interval:
@@ -270,14 +304,15 @@ index 26fc926..167e1dd 100644
 -        if reverse:
 -            ys_over_time = [list(reversed(vs)) for vs in ys_over_time]
 -        ys = [_stack_seq(vs) for vs in ys_over_time]
-+    return scan(natif_jaxpr, inclusion_registry, _natural_defaults, *args, **bind_params)
++    return scan(natif_jaxpr, inclusion_registry, _natural_defaults, *args,
++                preserve_aliases=True, **bind_params)
 
 -    return [*carry, *ys]
 
  inclusion_registry[lax.scan_p] = _inclusion_scan_p
 
 diff --git a/immrax/inclusion/paired_quadratic_transform.py b/immrax/inclusion/paired_quadratic_transform.py
-index 26ef8b6..7c5aa6b 100644
+index 26ef8b6..cc21201 100644
 --- a/immrax/inclusion/paired_quadratic_transform.py
 +++ b/immrax/inclusion/paired_quadratic_transform.py
 @@ -17,7 +17,7 @@ where it is not. Callers extend the registry for one transform through
@@ -293,7 +328,7 @@ index 26ef8b6..7c5aa6b 100644
  from jax import lax
  from jax.extend.core import Literal, primitives
 
-+from ._jaxpr import live_equations, scan
++from ._jaxpr import live_equations, repeated_calls, reusable, scan
  from .interval import Interval
  from .paired_quadratic import (
      PairedQuadratic,
@@ -306,7 +341,7 @@ index 26ef8b6..7c5aa6b 100644
 
  def pair_jaxpr(jaxpr, consts, *args, registry=None, source_size=None) -> list[Any]:
      """Evaluate the live output slice; abstract equations use ``registry``.
-@@ -389,26 +392,18 @@ def pair_jaxpr(jaxpr, consts, *args, registry=None, source_size=None) -> list[An
+@@ -389,26 +392,24 @@ def pair_jaxpr(jaxpr, consts, *args, registry=None, source_size=None) -> list[An
              return pair_from_interval(value, source_size)
          return value
 
@@ -325,28 +360,34 @@ index 26ef8b6..7c5aa6b 100644
 -    for index, equation in enumerate(jaxpr.eqns):
 -        if index not in live_equations:
 -            continue
-+    for equation in live_equations(jaxpr):
++    equations = live_equations(jaxpr)
++    calls = repeated_calls(equations, evaluate, registry, _pair_defaults)
++    for equation in equations:
          inputs = [read(v) for v in equation.invars]
          if any(_is_abstract(value) for value in inputs):
              if equation.primitive is primitives.jit_p:
                  closed = equation.params["jaxpr"]
 -                answer = pair_jaxpr(closed.jaxpr, closed.consts, *inputs,
 -                                                     registry=registry, source_size=source_size)
-+                answer = evaluate(closed.jaxpr, closed.consts, *inputs)
++                call = reusable(calls, equation, inputs, registry, _pair_defaults)
++                if call is None:
++                    answer = evaluate(closed.jaxpr, closed.consts, *inputs)
++                else:
++                    answer = call(*inputs)
 +            elif equation.primitive is lax.scan_p and lax.scan_p not in registry:
 +                answer = scan(evaluate, registry, _pair_defaults, *inputs, **equation.params)
              elif (rule := registry.get(equation.primitive)) is None:
                  raise UnsupportedPairPrimitive(equation.primitive)
              else:
 diff --git a/immrax/inclusion/taylor.py b/immrax/inclusion/taylor.py
-index 2ca837f..c0f6f07 100644
+index 2ca837f..889794d 100644
 --- a/immrax/inclusion/taylor.py
 +++ b/immrax/inclusion/taylor.py
 @@ -50,6 +50,7 @@ from jax._src import ad_util
  from jax._src.core import Literal
  from jax.tree_util import register_pytree_node_class
 
-+from ._jaxpr import live_equations, scan
++from ._jaxpr import live_equations, repeated_calls, reusable, scan
  from .interval import Interval
 
 
@@ -396,14 +437,178 @@ index 2ca837f..c0f6f07 100644
      def read(variable):
          return variable.val if isinstance(variable, Literal) else env[variable]
 
-@@ -1469,9 +1454,7 @@ def interpret_inclusion_jaxpr(
+@@ -1469,9 +1454,13 @@ def interpret_inclusion_jaxpr(
          write(variable, value)
      for variable, value in zip(jaxpr.invars, args):
          write(variable, value)
 -    for index, equation in enumerate(jaxpr.eqns):
 -        if index not in live_equations:
 -            continue
-+    for equation in live_equations(jaxpr):
++    from . import _taylor_defaults
++
++    equations = live_equations(jaxpr)
++    calls = {}
++    if registry is taylor_inclusion_registry and is_abstract is _is_abstract and on_rule is None:
++        calls = repeated_calls(equations, taylor_jaxpr, registry, _taylor_defaults)
++    for equation in equations:
          subfuns, bind_params = equation.primitive.get_bind_params(equation.params)
          inputs = [read(variable) for variable in equation.invars]
          if any(is_abstract(value) for value in inputs):
+@@ -1484,7 +1473,12 @@ def interpret_inclusion_jaxpr(
+                 ) from error
+             if on_rule is not None:
+                 on_rule(equation.primitive)
+-            answer = rule(*subfuns, *inputs, **bind_params)
++            call = (reusable(calls, equation, inputs, registry, _taylor_defaults)
++                    if rule is _jit_rule else None)
++            if call is None:
++                answer = rule(*subfuns, *inputs, **bind_params)
++            else:
++                answer = call(*inputs)
+         else:
+             answer = equation.primitive.bind(*subfuns, *inputs, **bind_params)
+         if equation.primitive.multiple_results:
+diff --git a/tests/test_interpreter_staging.py b/tests/test_interpreter_staging.py
+new file mode 100644
+index 0000000..858acb7
+--- /dev/null
++++ b/tests/test_interpreter_staging.py
+@@ -0,0 +1,138 @@
++"""Interpreter boundaries, runnable without the review harness."""
++
++import jax
++import jax.numpy as jnp
++import pytest
++from jax import lax
++from jax.extend.core import primitives
++
++from immrax.inclusion import Interval, natif, nif, pqif, taylor, tmif
++from immrax.inclusion import paired_quadratic_transform as pair
++from immrax.inclusion._jaxpr import live_equations
++from immrax.inclusion.paired_quadratic import constant_pair
++
++
++def seed(transform, x):
++    if transform is natif:
++        return Interval(x, x)
++    if transform is tmif:
++        return taylor.constant_taylor_model(x, 1)
++    return constant_pair(x, 1)
++
++
++def test_closed_constants_and_scan_operands():
++    bias = jnp.array([4., 5.])
++    x = jnp.ones_like(bias)
++    body = jax.make_jaxpr(lambda a, c, z: (a + c + bias + z, c))(x, x, x)
++    assert len(body.consts) == 1
++    end, rows = nif._inclusion_scan_p(
++        Interval(x, x + 1), x, jnp.stack((x, 2*x)), jaxpr=body,
++        num_consts=1, num_carry=1, length=2)
++    assert jnp.array_equal(end.lower, 2*bias + 6)
++    assert jnp.array_equal(rows.upper, jnp.stack((x, bias + 4)))
++    assert jnp.array_equal(natif(jax.jit(lambda v: v + bias))(Interval(x, x)).lower, x + bias)
++
++
++def test_forwarded_natural_carry_retains_predicate_source():
++    x = Interval(jnp.array([-1.]), jnp.array([2.]))
++    body = jax.make_jaxpr(lambda c: (c,))(x.lower)
++    mask = nif.inclusion_registry[lax.gt_p](x, 0.)
++    y, = nif._inclusion_scan_p(x, jaxpr=body.jaxpr, num_consts=0, num_carry=1, length=3)
++    assert jnp.all((y * mask).lower == 0)
++
++
++@pytest.mark.parametrize("transform", [natif, tmif, pqif])
++def test_mixed_reverse_and_exhaustion(transform):
++    x = jnp.arange(1., 6.)
++    run = transform(lambda v: lax.scan(lambda c, z: (c + z, c), 0., v, reverse=True))
++    _, rows = run(seed(transform, x))
++    expected = seed(transform, jnp.array([14., 12., 9., 5., 0.]))
++    for a, b in zip(jax.tree.leaves(rows), jax.tree.leaves(expected), strict=True):
++        assert jnp.array_equal(a, b)
++    for length in (1, 2):
++        def f(v):
++            return lax.scan(lambda c, _: (c + v, lax.erf(c)), jnp.zeros_like(v),
++                            None, length=length)
++        if length == 1:
++            assert jnp.all(transform(f)(seed(transform, x))[1] == 0)
++        else:
++            with pytest.raises(NotImplementedError, match="erf"):
++                transform(f)(seed(transform, x))
++
++
++@pytest.mark.parametrize("transform", [tmif, pqif])
++def test_rolled_tail_and_local_reuse(transform):
++    inner = jax.jit(lax.neg)
++
++    def run(v):
++        c, rows = lax.scan(lambda c, z: (c + z, c), 0., v)
++        return inner(c), inner(rows[0]), inner(c + 2.)
++
++    x = jnp.arange(6.)
++    graph = jax.make_jaxpr(lambda a: transform(run)(seed(transform, a)))(x).jaxpr
++    assert any(e.primitive is lax.scan_p and e.params["length"] == 5 for e in graph.eqns)
++    calls = [e.params["jaxpr"] for e in graph.eqns if e.primitive is primitives.jit_p]
++    assert len(calls) > len(set(calls))
++
++
++@pytest.mark.parametrize("transform", [tmif, pqif])
++def test_custom_carry_is_never_probed_or_flattened(transform, monkeypatch):
++    seen = []
++
++    def mark(x):
++        seen.append(getattr(x, "certificate", 0))
++        y = -x
++        y.certificate = seen[-1] + 1
++        return y
++
++    def f(v):
++        return lax.scan(lambda c, _: (-c, None), v, None, length=3)[0]
++
++    registry = (taylor.taylor_inclusion_registry if transform is tmif
++                else pair.pair_primitive_rules)
++    monkeypatch.setitem(registry, lax.neg_p, mark)
++    assert transform(f)(seed(transform, jnp.ones(1))).certificate == 3
++    assert seen == [0, 1, 2]
++
++
++def test_taylor_jit_lookup_and_private_hook(monkeypatch):
++    inner = jax.jit(lax.neg)
++    graph = jax.make_jaxpr(lambda v: (inner(v), inner(v)))(jnp.ones(1))
++    x = seed(tmif, jnp.ones(1))
++    jit = primitives.jit_p
++    events = []
++    result = taylor.interpret_inclusion_jaxpr(
++        graph.jaxpr, graph.consts, x, registry={jit: lambda v, **_: [v]},
++        is_abstract=taylor._is_abstract, label="private", on_rule=events.append)
++    assert events == [jit, jit] and all(v is x for v in result)
++    monkeypatch.delitem(taylor.taylor_inclusion_registry, jit)
++    with pytest.raises(NotImplementedError, match="jit"):
++        taylor.taylor_jaxpr(graph.jaxpr, graph.consts, x)
++
++
++def test_private_pair_mapping_with_default_items():
++    class Rules(dict):
++        def get(self, op, default=None):
++            return (lambda x: x) if op is lax.neg_p else super().get(op, default)
++
++    inner = jax.jit(lax.neg)
++    graph = jax.make_jaxpr(lambda v: (inner(v), inner(v)))(jnp.ones(1))
++    rules = Rules(pair.pair_primitive_rules)
++
++    @jax.jit
++    def run(x):
++        outputs = pair.pair_jaxpr(graph.jaxpr, graph.consts, constant_pair(x, 1),
++                                  registry=rules, source_size=1)
++        return outputs[1].lower.constant
++
++    assert jnp.all(run(jnp.ones(1)) == 1)
++
++
++def test_effect_dependencies_survive_slicing():
++    def f(x):
++        lax.erf(x)
++        jax.debug.callback(lambda _: None, -x)
++        return 1.
++
++    kept = live_equations(jax.make_jaxpr(f)(1.).jaxpr)
++    assert len(kept) == 2 and kept[0].primitive is lax.neg_p and kept[1].effects

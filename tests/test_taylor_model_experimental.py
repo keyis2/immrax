@@ -9,23 +9,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.taylor_helpers import evaluate_polynomial
 from immrax.inclusion.interval import Interval
 from immrax.inclusion import taylor as taylor_module
 from immrax.inclusion.taylor import (
     TaylorModel,
     _square,
-    append_taylor_sources,
-    evaluate_polynomial,
-    inflate_taylor_remainder,
-    interval_taylor_model,
-    lift_taylor_remainder_to_sources,
-    marginalize_taylor_sources,
     normalized_taylor_seed,
     polynomial_range,
-    select_taylor_model,
-    taylor_endpoint_models,
-    taylor_hull,
-    taylor_inclusion_margins,
     taylor_range,
     taylor_relu,
     tmif,
@@ -681,141 +672,3 @@ def test_composite_pointwise_errors_stay_in_remainder():
         jnp.all(pointwise_errors >= result.remainder.lower - 1e-12)
         & jnp.all(pointwise_errors <= result.remainder.upper + 1e-12)
     )
-
-
-def test_remainder_lift_is_fiber_exact_for_vector_model():
-    value = _vector_model()
-    lifted = lift_taylor_remainder_to_sources(value)
-
-    assert lifted.source_size == value.source_size + value.size
-    np.testing.assert_allclose(lifted.remainder.lower, 0.0)
-    np.testing.assert_allclose(lifted.remainder.upper, 0.0)
-    source = jnp.array([0.3, -0.7])
-    for remainder_source in itertools.product((-1.0, 0.25, 1.0), repeat=2):
-        remainder_source = jnp.asarray(remainder_source)
-        original_polynomial = evaluate_polynomial(value, source)
-        midpoint = 0.5 * (value.remainder.lower + value.remainder.upper)
-        radius = 0.5 * (value.remainder.upper - value.remainder.lower)
-        expected = original_polynomial + midpoint + radius * remainder_source
-        actual = evaluate_polynomial(
-            lifted, jnp.concatenate((source, remainder_source))
-        )
-        np.testing.assert_allclose(actual, expected)
-
-
-def test_remainder_lift_is_exact_for_scalar_model():
-    value = _scalar_model(0.2, 0.4, quadratic=-0.1, remainder=(-0.3, 0.5))
-    lifted = lift_taylor_remainder_to_sources(value)
-    assert lifted.source_size == 2
-    for source, remainder_source in itertools.product(
-        np.linspace(-1.0, 1.0, 7), np.linspace(-1.0, 1.0, 7)
-    ):
-        expected = (
-            evaluate_polynomial(value, jnp.asarray([source]))
-            + 0.1
-            + 0.4 * remainder_source
-        )
-        actual = evaluate_polynomial(
-            lifted, jnp.asarray([source, remainder_source])
-        )
-        np.testing.assert_allclose(actual, expected)
-
-
-def test_marginalization_contains_all_eliminated_source_samples():
-    value = TaylorModel(
-        jnp.array([0.2, -0.4]),
-        jnp.array([[0.3, -0.2, 0.4], [-0.1, 0.25, -0.35]]),
-        jnp.array(
-            [
-                [[0.1, 0.12, -0.08], [0.04, -0.2, 0.16], [0.02, -0.06, 0.3]],
-                [[-0.2, 0.06, 0.1], [-0.02, 0.14, -0.18], [0.08, 0.04, -0.1]],
-            ]
-        ),
-        Interval(jnp.array([-0.03, -0.04]), jnp.array([0.05, 0.02])),
-    )
-    marginalized = marginalize_taylor_sources(value, 1)
-    kept_sources = jnp.linspace(-1.0, 1.0, 7)
-    eliminated_sources = np.asarray(
-        list(itertools.product(np.linspace(-1.0, 1.0, 9), repeat=2))
-    )
-    for kept_source in kept_sources:
-        retained = evaluate_polynomial(marginalized, jnp.asarray([kept_source]))
-        exact_polynomials = jax.vmap(
-            lambda eliminated: evaluate_polynomial(
-                value, jnp.concatenate((jnp.asarray([kept_source]), eliminated))
-            )
-        )(eliminated_sources)
-        errors = exact_polynomials - retained
-        assert bool(jnp.all(errors >= marginalized.remainder.lower - 1e-12))
-        assert bool(jnp.all(errors <= marginalized.remainder.upper + 1e-12))
-
-
-def test_taylor_hull_contains_both_source_fibers():
-    first = _vector_model()
-    second = TaylorModel(
-        jnp.array([-0.1, 0.4]),
-        jnp.array([[0.1, 0.05], [-0.2, 0.15]]),
-        jnp.array(
-            [[[0.02, 0.06], [-0.01, 0.1]], [[-0.08, 0.02], [0.04, 0.03]]]
-        ),
-        Interval(jnp.array([-0.08, -0.03]), jnp.array([0.12, 0.09])),
-    )
-    hull = taylor_hull(first, second)
-    for source in _sources(count=9):
-        retained = evaluate_polynomial(hull, source)
-        for value in (first, second):
-            polynomial = evaluate_polynomial(value, source)
-            lower_error = polynomial + value.remainder.lower - retained
-            upper_error = polynomial + value.remainder.upper - retained
-            assert bool(jnp.all(lower_error >= hull.remainder.lower - 1e-12))
-            assert bool(jnp.all(upper_error <= hull.remainder.upper + 1e-12))
-
-
-def test_inflate_select_interval_and_endpoint_helpers_are_jittable():
-    seed = normalized_taylor_seed(jnp.array([-0.2]), jnp.array([0.4]))
-    interval_only = interval_taylor_model(-0.3, 0.5, seed)
-    inflated = jax.jit(
-        lambda value: inflate_taylor_remainder(value, relative=0.5, absolute=0.1)
-    )(interval_only)
-    np.testing.assert_allclose(inflated.remainder.lower, -0.6)
-    np.testing.assert_allclose(inflated.remainder.upper, 0.8)
-
-    selected = jax.jit(select_taylor_model)(
-        jnp.array(True), inflated, interval_only
-    )
-    _assert_model_allclose(selected, inflated)
-    lower, upper = taylor_endpoint_models(inflated)
-    np.testing.assert_allclose(taylor_range(lower).lower, -0.6)
-    np.testing.assert_allclose(taylor_range(lower).upper, -0.6)
-    np.testing.assert_allclose(taylor_range(upper).lower, 0.8)
-    np.testing.assert_allclose(taylor_range(upper).upper, 0.8)
-
-
-def test_inclusion_margins_match_analytic_affine_case_under_jit():
-    outer = TaylorModel(
-        jnp.array([0.0]),
-        jnp.array([[0.5]]),
-        jnp.zeros((1, 1, 1)),
-        Interval(jnp.array([-0.4]), jnp.array([0.6])),
-    )
-    inner = TaylorModel(
-        jnp.array([0.1]),
-        jnp.array([[0.2]]),
-        jnp.zeros((1, 1, 1)),
-        Interval(jnp.array([-0.1]), jnp.array([0.2])),
-    )
-    lower_margin, upper_margin = jax.jit(taylor_inclusion_margins)(outer, inner)
-    np.testing.assert_allclose(lower_margin, 0.1)
-    np.testing.assert_allclose(upper_margin, 0.0, atol=1e-15)
-
-
-def test_source_operations_reject_invalid_static_counts_and_shapes():
-    value = _vector_model()
-    with pytest.raises(ValueError):
-        append_taylor_sources(value, -1)
-    with pytest.raises(ValueError):
-        marginalize_taylor_sources(value, -1)
-    with pytest.raises(ValueError):
-        marginalize_taylor_sources(value, value.source_size + 1)
-    with pytest.raises(ValueError):
-        taylor_hull(value, append_taylor_sources(value, 1))

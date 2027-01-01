@@ -8,7 +8,7 @@ from jax import lax
 import numpy as np
 
 import immrax as irx
-from immrax.inclusion import normalized_taylor_seed, taylor_range, tmif
+from immrax.inclusion.taylor import normalized_taylor_seed, taylor_range, tmif
 
 
 CORE_HALF_SIZE = jnp.asarray([0.4995, 0.4995, 0.4995])

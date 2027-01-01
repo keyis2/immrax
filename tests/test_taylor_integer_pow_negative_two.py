@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.taylor_helpers import evaluate_polynomial
 from immrax.inclusion.interval import Interval
 from immrax.inclusion.taylor import (
     TaylorModel,
@@ -15,7 +16,6 @@ from immrax.inclusion.taylor import (
     _square,
     _unary_second_order,
     constant_taylor_model,
-    evaluate_polynomial,
     normalized_taylor_seed,
     taylor_range,
     tmif,

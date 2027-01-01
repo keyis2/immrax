@@ -33,20 +33,11 @@ def load(revision):
     return module("immrax.inclusion.nif", code)
 
 
-def wrap(s, k):
-    return (jnp.argmin(s) + k).astype(jnp.int8)
-
-
-def place(s, k):
-    return jnp.zeros(4).at[jnp.argmin(s) + k].set(1.)
-
-
-scores = ([0, 0], [1, 1])
-cases = [(wrap, scores, (127, 129)), (place, scores, (0, 2))]
+from examples import cases, multiply, place
 
 
 def enumerate_box(lo, hi):
-    ranges = [range(a, b + 1) for a, b in zip(lo.flat, hi.flat)]
+    ranges = [range(int(a), int(b) + 1) for a, b in zip(lo.flat, hi.flat)]
     return [jnp.array(xs, dtype=lo.dtype).reshape(lo.shape)
             for xs in itertools.product(*ranges)]
 
@@ -64,5 +55,14 @@ def check(nif, f, *boxes):
 
 if __name__ == "__main__":
     implementation = load(sys.argv[1] if len(sys.argv) > 1 else "bad2e4b")
+    trace = jax.make_jaxpr(place)(jnp.zeros(2, int), jnp.int64(0)).jaxpr
+    assert any(e.primitive == jax.lax.convert_element_type_p
+               and e.invars[0].aval.dtype == jnp.int64
+               and e.outvars[0].aval.dtype == jnp.int32 for e in trace.eqns)
+    assert trace.eqns[-1].primitive == jax.lax.scatter_p
+    try:
+        check(implementation, multiply, ([0, 0], [1, 1]))
+    except NotImplementedError as exc:
+        print("unsupported", exc)
     for case in cases:
         check(implementation, *case)

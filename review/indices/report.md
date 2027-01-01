@@ -51,3 +51,32 @@ uses samples from -eye outside [0,1]³ and exercises only point choices.
   Unrelated data are lifted from their public hulls. All components' masks
   are intersected, which wrongly assumes globally synchronized choices.
   Missing index metadata falls through to endpoint writes.
+
+## Differential examples
+
+`examples.py` supplies complete domains. With x64, the Jaxpr of place
+contains i64 argmin → add → lt/add/select_n (negative normalization) →
+i32 conversion → broadcast → scatter. The check asserts the implicit cast.
+Both e8b387f and ef0eb0b's immediate parent c7e7cb6 give the same counts
+on the first 13 boxes. ef0eb0b and bad2e4b agree.
+
+* New misses: select_wrap, read and rows. In select_wrap the old public
+  hull [-128,383] casts fortuitously to the full int8 range. Retained
+  choice 0 casts [127,128] to [127,-128]. A second select on the same
+  index takes that reversed pair or zero. Its hull [0,0] misses 10/16.
+  In read, even a lossless cast lets dynamic slice read only 0 and 1,
+  missing 2. In rows the two argmins are fixed to [0,1], yet the mask
+  intersection is empty. The fallback writes scenario [0,0].
+* Improvements: point_wrap crosses the signed boundary with exact choices
+  and point_place needs the interior destination. Both now enclose 8/8.
+  cast_collision also passes. Mutually exclusive indices 0 and 256
+  become the same byte, but both correlated updates must survive.
+* Inherited: wrap, place, table, bare, bool_cast and offset_overflow.
+  The second place uses explicit drop semantics. The implicit conversion
+  turns 2^32 into destination zero, missed even with ordered output.
+  Gather of an interval table can hand [127,128] to cast. Plain [255,257]
+  wraps to uint8 even without choices. Both ends of [-1,1] are true but
+  zero is false. Adding one to int8 [126,127] overflows before any later cast.
+* Unsupported is separate. A floating index is invalid JAX input.
+  A valid scatter-multiply has no natif rule. Neither establishes a returned
+  wrong bound. No claims here depend on an out-of-bounds promise.

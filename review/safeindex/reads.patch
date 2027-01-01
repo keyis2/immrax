@@ -1,5 +1,5 @@
 diff --git a/immrax/inclusion/nif.py b/immrax/inclusion/nif.py
-index 26fc926..962d1e4 100644
+index 26fc926..083b149 100644
 --- a/immrax/inclusion/nif.py
 +++ b/immrax/inclusion/nif.py
 @@ -1,3 +1,4 @@
@@ -7,17 +7,17 @@ index 26fc926..962d1e4 100644
  from functools import wraps
  from typing import Any, Callable, Sequence
  
-@@ -273,6 +274,9 @@ def _inclusion_argminmax_p(x, *, axes, index_dtype, is_min):
-     )
-     out_lower, out_upper = _masked_hull(values, values, candidate_mask)
-     out = Interval(out_lower, out_upper)
-+    # Different rows need not have a common winning label.
-+    if out.size != 1:
-+        return out
+@@ -301,87 +302,89 @@ def _inclusion_broadcast_in_dim_p(x, **kwargs):
+     lower = lax.broadcast_in_dim_p.bind(discrete.lower, **scenario_kwargs)
+     upper = lax.broadcast_in_dim_p.bind(discrete.upper, **scenario_kwargs)
+     mask = lax.broadcast_in_dim_p.bind(discrete.mask, **scenario_kwargs)
++    # Labels are local to each reduced row. Two different broadcasts
++    # (e.g. i[:, None] and i[None, :]) need not align those rows.
++    source = discrete.source if x.size == 1 else object()
      return _with_discrete_enclosure(
-         out, values, values, candidate_mask, object(), tighten=False
+-        out, lower, upper, mask, discrete.source, tighten=False
++        out, lower, upper, mask, source, tighten=False
      )
-@@ -307,81 +311,70 @@ def _inclusion_broadcast_in_dim_p(x, **kwargs):
  
  
  def _inclusion_dynamic_slice_p(operand, *start_indices, **kwargs):
@@ -127,37 +127,47 @@ index 26fc926..962d1e4 100644
 +                      lax.GatherScatterMode.CLIP):
 +        raise NotImplementedError("unsupported uncertain gather mode")
 +
++    def output_mask(mask):
++        if primitive is lax.gather_p:
++            # Non-offset output axes correspond in order to index batch axes.
++            return jnp.expand_dims(mask, params["dimension_numbers"].offset_dims)
++        return mask
++
 +    def one(starts, live):
 +        point = live
 +        for k in positions:
-+            point = point & jnp.all(starts[k].lower == starts[k].upper)
++            point = point & (starts[k].lower == starts[k].upper)
++        if primitive is lax.gather_p:
++            point = jnp.all(point, axis=-1, keepdims=True)
 +        # Do not submit speculative addresses for dead or non-point slots.
 +        address = [jnp.where(point, i.lower, 0) if isinstance(i, Interval) else i
 +                   for i in starts]
 +        result = read(data, *address, **params)
++        if primitive is lax.gather_p:
++            point = output_mask(point[..., 0])
 +        return Interval(jnp.where(point, result.lower, lo),
 +                        jnp.where(point, result.upper, hi))
 +
 +    k = positions[0]
 +    d = _discrete_enclosure(indices[k])
-+    if d is None or len(positions) != 1:
++    # Do not pair labels across starts or components of an index vector.
++    if (d is None or len(positions) != 1
++            or (primitive is lax.gather_p and indices[k].shape[-1] != 1)):
 +        return one(indices, True)
 +
-+    # A scalar winner has one mask for the whole address, independent of
-+    # gather output layout. Discard provenance after taking the union.
-+    live = jnp.all(d.mask, axis=tuple(range(d.mask.ndim - 1)))
 +    starts = list(indices)
 +    results = []
 +    for s in range(d.lower.shape[-1]):
 +        starts[k] = Interval(d.lower[..., s], d.upper[..., s])
-+        results.append(one(starts, live[s]))
++        results.append(one(starts, d.mask[..., s]))
 +    lower = jnp.stack([r.lower for r in results], axis=-1)
 +    upper = jnp.stack([r.upper for r in results], axis=-1)
-+    return Interval(*_masked_hull(lower, upper, live))
++    mask = output_mask(d.mask[..., 0, :]) if primitive is lax.gather_p else d.mask
++    return Interval(*_masked_hull(lower, upper, mask))
  
  
  def _inclusion_scatter_p(operand, scatter_indices, updates, **kwargs):
-@@ -667,15 +660,28 @@ def _inclusion_cond_p(index, *args, **bind_params):
+@@ -667,15 +670,28 @@ def _inclusion_cond_p(index, *args, **bind_params):
  inclusion_registry[lax.cond_p] = _inclusion_cond_p
  
  
@@ -193,7 +203,7 @@ index 26fc926..962d1e4 100644
  
      x_discrete = _discrete_enclosure(x)
      y_discrete = _discrete_enclosure(y)
-@@ -696,10 +702,11 @@ def _inclusion_add_p(x: Interval, y: Interval) -> Interval:
+@@ -696,10 +712,11 @@ def _inclusion_add_p(x: Interval, y: Interval) -> Interval:
          return out
      xl, xu, xm = x_scenarios
      yl, yu, ym = y_scenarios
@@ -207,7 +217,7 @@ index 26fc926..962d1e4 100644
          jnp.logical_and(xm, ym),
          discrete.source,
      )
-@@ -898,7 +905,29 @@ def _inclusion_not_p(x) -> Interval:
+@@ -898,7 +915,29 @@ def _inclusion_not_p(x) -> Interval:
  
  
  def _inclusion_convert_element_type_p(x, **kwargs) -> Interval:

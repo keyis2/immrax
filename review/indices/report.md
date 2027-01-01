@@ -111,3 +111,38 @@ No data-dependent Python branch or host extraction occurs in the rules.
 These are local guarantees on valid input enclosures, not a general
 soundness result for natif. Widening an address alone would still feed
 endpoint-only consumers. That is why the proposal includes consumers.
+
+## Write contract
+
+* hidden makes each arm's [i,i+256] look like the single byte i.
+  Yet address 2 is reachable on four inputs. Equality after conversion
+  cannot certify an earlier cast. In scatter_index a first replacement
+  writes [1,2] and creates the next uncertain addresses.
+* inactive has only winners 0 and 2. Even after widening updates the
+  middle cell must stay zero in the focused proposal. unrelated exercises
+  independent operand/update data, where public-hull reuse works.
+  two_sources loses address metadata at add, predicate at bool conversion,
+  diagonal at concatenate. no_source starts without it.
+* In rows, masks can overlap without being equal. One fixed 0 and one
+  free row admit [0,1] even though only scenario 0 is jointly active.
+  cross shows the same error before scatter via two broadcast directions.
+  gather_rows broadcasts the mask onto columns instead of rows.
+* repeated is one input with two legal final values at cell 0. CPU chose
+  2. The additional -1 is a portability check, not an observed CPU miss.
+  Point addresses do not imply unique writers. Addition accumulates,
+  so the replacement proof cannot justify reduction.
+
+Downstream on the unpatched path must establish valid ordered input and
+intermediate bounds, one globally consistent scalar witness (including
+any reused updates), nonempty aligned masks, point addresses per live
+choice, fixed addresses if metadata is absent, and full coverage of
+conversions, normalization and arithmetic with no unproved overflow.
+Check index modes, in-bounds promises and sorted/unique promises.
+Require disjoint replacement writes or a proven common winner/value.
+Exclude unsupported reductions and unverified control flow, NaNs and
+unsupported dtype conversions. The proposed scope assumes valid public
+hulls and masks on entry, standard equal-dtype integer add, ordered real
+or integer data, nonempty read tables and ordinary JAX index sizes. It
+does not repair prior losses in other arithmetic, predicate hints,
+general integer select or arbitrary transformations. Never accept refusal,
+empty feasibility or invalid bounds as a certificate.

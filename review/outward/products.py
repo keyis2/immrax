@@ -6,6 +6,7 @@ from jax import lax
 import jax.numpy as jnp
 import numpy as np
 
+import correction
 from immrax.inclusion import interval, tmif, taylor as tm, quadratic_polynomial as qp
 from immrax.inclusion import paired_quadratic as pq, pqif
 
@@ -112,7 +113,12 @@ def taylor():
                                              preferred_element_type=jnp.float64)
     print("preferred output point/model", preferred(a, b).dtype,
           tmif(preferred)(tm.constant_taylor_model(a, 1), b).dtype)
-    return mixed, b, lifted
+    params = {"dimension_numbers": (((0,), (0,)), ((), ()))}
+    for args in ((mixed, b), (b, mixed)):
+        same(correction._dot_general(*args, **params), lifted)
+    same(correction._dot_general(x, y, **params), tmif(dot)(x, y))
+    rejects(ValueError, correction._dot_general, x, tm.constant_taylor_model(y, 2), **params)
+    print("guarded mixed operands agree with lift on both sides")
 
 def quadratic():
     # Small dyadic coefficients make the grid evaluations exact. Include
@@ -159,6 +165,16 @@ def quadratic():
     r = qp.quadratic_range(p)
     print("vertex lower", float(r.lower), "signed error",
           float(F(float(r.lower)) + F(1, 6)), "upper", float(r.upper))
+    if hasattr(qp, "_one_source"):
+        # Positive and negative stationary points, cancellation and boundary ties.
+        c = jnp.array([0., 0., 1./6, -1./6, 0., 0.])
+        a = jnp.ones((6, 1))
+        q = jnp.array([3., -3., 3., -3., 1., -1.])[:, None, None]
+        g = jax.jit(correction._one_source)(c, a, q)
+        for i in range(6):
+            target = F(float(c[i])) - 1 / (2*F(float(q[i, 0, 0])))
+            assert F(float(g.lower[i])) <= target <= F(float(g.upper[i]))
+        print("guarded vertex lower", float(g.lower[0]), "plus sign, cancellation and ties checked")
     # Pair flags are local to contributing axes, not Taylor top.
     pair = pq.pair_from_interval(interval(jnp.array([[1., 1.], [0., 1.]]),
                                           jnp.array([[2., 2.], [1., 0.]])), 1)

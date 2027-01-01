@@ -232,3 +232,51 @@ An ordered singleton pair with c=1, a=(2⁻⁵³,0), A=0 already has global
 upper 1, short by 2⁻⁵³ at (1,0), on both revisions. This is inherited
 addition error. Staging and common subexpressions give no guarantee of
 bitwise equality under compiler fusion.
+
+## Standalone corrections and proof limits
+
+`correction.py` contains review-only alternatives with the same rule
+signatures. No registry mutations or changes to input precision, reduction
+policies, primitive rejection or validity conventions. The paired check
+uses the transform's local extension point. The other alternatives are
+called directly. Each addresses a particular failure.
+
+* **Lines 9–37.** Use magnitude bits for subnormals. A float comparison
+  alone proved unreliable in the compiled vector. For any such t,
+  |sin(t)| ≤ |t| < smallest normal. Include that symmetric interval
+  so endpoint flushing cannot remove the value. For cosine include 1
+  even if the crossing at zero was missed. The neighbor below 1 also
+  covers these cosines by 1−cos(t) ≤ t²/2. For other values allow one
+  neighbor outward, clamped at ±1. If the endpoint functions return a
+  bracketing neighbor of the exact value, no other nonzero results
+  collapse to zero and the derivative signs are reliable, this covers
+  their errors by monotonicity of min/max. Exact zeros survive. This is
+  a conditional extra allowance, **no claim that JAX guarantees faithful
+  trig on every backend**.
+* **Lines 40–75.** Replace rounded sector quotients in both global and
+  local decisions. Strict equal derivative signs and width below π
+  establish a monotone sector by the zero spacing proof. Use the
+  appropriate endpoint envelopes there. The Taylor integral remainder
+  is bounded by −f(range) times the squared displacement divided by
+  two, exchanging square endpoints for negative multipliers. A single
+  polynomial can keep this envelope across a critical point. Otherwise
+  use the global hull, also directly for constant pairs. Route through
+  the existing input validity and poisoning logic. This assumes enclosing
+  incoming ranges, correct singleton identification and enclosing
+  polynomial operations. It does not account for roundoff in nonconstant
+  curvature coefficients.
+* **Lines 78–85.** If model leaf dtypes differ, restore the original
+  point promotion and hence the original product and sum types, on
+  either side. This is a static guard, with no forced precision. The
+  original dispatch still handles masks, two models and point-only binds.
+  Homogeneous products keep the proposal's top behavior. No new error
+  budget is claimed for multiplication or summation.
+* **Lines 88–100, comparison ref only.** Guard the new nonzero interior
+  vertex. With a=|l| the magnitude is (a/|q|)·½·a. These operations are
+  monotone on nonnegative operands. One upward neighbor after each
+  operation bounds the magnitude under correctly rounded normal arithmetic.
+  Round the final sum upward, or negate an upward difference for the lower
+  bound. This last step alone would be inadequate after cancellation.
+  Ties, linear cases and endpoint evaluations follow the source. This
+  local argument excludes underflow, overflow and reassociation across
+  the neighbor steps. Ordinary endpoint sums elsewhere remain unguarded.

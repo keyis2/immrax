@@ -483,7 +483,8 @@ def _mul(x, y):
     lx, qx = _component_ranges(x)
     ly, qy = _component_ranges(y)
     overflow = _iadd(_imul(lx, qy), _iadd(_imul(qx, ly), _imul(qx, qy)))
-    px, py = polynomial_range(x), polynomial_range(y)
+    px = _iadd(Interval(x.constant, x.constant), _iadd(lx, qx))
+    py = _iadd(Interval(y.constant, y.constant), _iadd(ly, qy))
     remainder = _iadd(
         overflow,
         _iadd(
@@ -513,7 +514,7 @@ def _square(x: TaylorModel) -> TaylorModel:
         _iscale(_imul(linear, quadratic), 2),
         _isquare(quadratic),
     )
-    polynomial = polynomial_range(x)
+    polynomial = _iadd(Interval(x.constant, x.constant), _iadd(linear, quadratic))
     remainder = _iadd(
         overflow,
         _iadd(
@@ -564,27 +565,17 @@ def _unary_second_order(x: TaylorModel, function: str, exponent=None) -> TaylorM
     """Centered order-2 unary rule with masked finite fallbacks or top."""
 
     c = x.constant
+    if function in ("sin", "cos"):
+        sin, cos = jnp.sin(c), jnp.cos(c)
+        value, slope = (sin, cos) if function == "sin" else (cos, -sin)
+        return _second_order_candidate(
+            x, value, slope, -value, Interval(-jnp.ones_like(c), jnp.ones_like(c))
+        )
+
     input_bounds = taylor_range(x)
     # Lagrange points lie between the expansion point and represented values.
     derivative_lower = jnp.minimum(input_bounds.lower, c)
     derivative_upper = jnp.maximum(input_bounds.upper, c)
-
-    if function == "sin":
-        return _second_order_candidate(
-            x,
-            jnp.sin(c),
-            jnp.cos(c),
-            -jnp.sin(c),
-            Interval(-jnp.ones_like(c), jnp.ones_like(c)),
-        )
-    if function == "cos":
-        return _second_order_candidate(
-            x,
-            jnp.cos(c),
-            -jnp.sin(c),
-            -jnp.cos(c),
-            Interval(-jnp.ones_like(c), jnp.ones_like(c)),
-        )
 
     if function == "atan":
         input_is_real = ~jnp.isnan(input_bounds.lower)
@@ -758,9 +749,10 @@ def _atan2(y, x, **params):
     x_bounds, y_bounds = taylor_range(x), taylor_range(y)
 
     right = _atan(_div(y, x))
-    upper_half = _sub(jnp.pi / 2, _atan(_div(x, y)))
-    lower_half = _sub(-jnp.pi / 2, _atan(_div(x, y)))
-    negative_x_nonnegative_y = _add(_atan(_div(y, x)), jnp.pi)
+    complement = _atan(_div(x, y))
+    upper_half = _sub(jnp.pi / 2, complement)
+    lower_half = _sub(-jnp.pi / 2, complement)
+    negative_x_nonnegative_y = _add(right, jnp.pi)
     result = _interval_only(-jnp.pi, jnp.pi, like)
     result = _where_model(
         (x_bounds.upper < 0) & (y_bounds.lower >= 0),
@@ -1285,11 +1277,18 @@ def _split(x, *, sizes, axis):
 def _dot_general(a, b, **params):
     if not isinstance(a, TaylorModel) and not isinstance(b, TaylorModel):
         return lax.dot_general_p.bind(a, b, **params)
+    # A point factor has only a constant term. Keep it as an array so
+    # _mul applies exact signed scaling to every coefficient and remainder.
     like = _template(a, b)
-    a, b = _promote(a, like), _promote(b, like)
     (ac, bc), (ab, bb) = params["dimension_numbers"]
-    a = _moveaxis(a, ab + ac, tuple(range(len(ab) + len(ac))))
-    b = _moveaxis(b, bb + bc, tuple(range(len(bb) + len(bc))))
+
+    def front(value, axes):
+        dest = tuple(range(len(axes)))
+        if _is_abstract(value):
+            return _moveaxis(_promote(value, like), axes, dest)
+        return jnp.moveaxis(jnp.asarray(value, dtype=jnp.result_type(value, float)), axes, dest)
+
+    a, b = front(a, ab + ac), front(b, bb + bc)
     batch_n, contract_n = len(ab), len(ac)
     a_free = a.shape[batch_n + contract_n :]
     b_free = b.shape[batch_n + contract_n :]

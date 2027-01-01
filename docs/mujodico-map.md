@@ -44,3 +44,75 @@ nested jaxprs, optional reductions and public imports inherited from main.
 | taylor_endpoint_product |468| remove |
 | taylor_integer_pow_negative_two |272| keep |
 | taylor_model_experimental |833| keep core |
+
+## Public files still changed
+
+`git diff --name-only --diff-filter=M origin/main` lists six files.
+
+* `immrax/inclusion/__init__.py` imports the two model transforms, requested
+  types and diagnostics, and loads the registered candidate-selection atom.
+* `immrax/inclusion/custom_if.py` carries static parameters through point,
+  batching, shape and inclusion dispatch, and supports custom JVP with
+  materialized zero tangents. The removed affine dispatcher owned defaif.
+* `immrax/inclusion/nif.py` supplies JAX 0.8 jit dispatch, closed constants,
+  control flow, predicates, arg-extrema metadata, indexing, scalar functions,
+  uncontracted dots and the factorization/solve rules. Also removes obsolete
+  registrations and corrects enclosure failures listed in the audit.
+* `immrax/refinement/factories.py` delays the LP import so that importing
+  immrax for inclusion does not require an incompatible solver.
+* `pyproject.toml` retains the branch's JAX 0.8 / Equinox 0.13 generation
+  (jit primitive and tracing interfaces) including the matching CUDA extra.
+  The published linrax release requires JAX 0.6. The incompatible legacy
+  extras are removed. LP refinement still requires a compatible installation.
+* `tests/test_inclusion.py` exercises disconnected winners, ties, batched
+  argmin and the surviving custom interval dispatcher.
+
+Before and after, AST comparison found the same arguments and defaults for
+all 41 requested functions and constructors. Dynamic registry comparison
+on JAX 0.8.3 found 68 → 68 natural, 45 → 46 Taylor and 40 → 40 paired rules,
+no missing keys. Taylor adds scan. Paired handles scan alongside nested jit.
+The private application and its own registrations were unavailable.
+
+## Measurement notes
+
+Run `python -m benchmarks.mujodico` at the cleaned revision. For the original
+run use the benchmark from 402e6c9 alongside the library at e8b387f00811.
+These are the exact commands to reproduce that combination in a fresh directory
+from the repository root, without switching branches.
+
+```sh
+mkdir -p .git/benchmark-original/benchmarks
+git archive e8b387f00811 immrax | tar -x -C .git/benchmark-original
+git show 402e6c9:benchmarks/mujodico.py > .git/benchmark-original/benchmarks/mujodico.py
+(cd .git/benchmark-original && python -m benchmarks.mujodico)
+python -m benchmarks.mujodico
+```
+
+CPU FP64, Python 3.12, JAX and jaxlib 0.8.3, Equinox 0.13.8, radius 0.001.
+Each row clears JAX caches, times trace and lowering plus compilation separately,
+then takes the median of 15 synchronized calls after warmup. Counts include
+nested equations per call site and count a scan body once. Each transform
+returns interval bounds. Width is the largest component span. Center and both
+diagonal corners are checked against the point function with tolerance 1e−10.
+These samples do not prove enclosure. The benchmark uses a planar seven-link
+chain, six coupled blocks in one 12×12 SPD system, a friction cone straddling
+contact, four planar rotations and 30 forced decay steps.
+
+[Intermediate runs](../benchmarks/changes.csv) include exploratory measurements
+under varying load. Read them by commit and workload. The final two complete
+sets in that file are the first baseline and the first optimized pass.
+The main report uses separate consecutive runs without simultaneous tests.
+
+| Change and example | Trace s | Compile s | Equations |
+|---|---:|---:|---:|
+| 31c9d27 stage scans, natural solve | .516 → .210 | 3.081 → .541 | 3627 → 659 |
+| 0bd854f scale point factors and reuse ranges, Taylor chain | .252 → .375 | 1.266 → 1.090 | 2449 → 1081 |
+| 9c08b0f share range kernels and static masks, paired chain | .516 → .447 | 2.154 → 2.116 | 3954 → 3554 |
+| 03646dd vectorize extrema, natural rotations | .431 → .062 | .576 → .184 | 1214 → 454 |
+| bad2e4b reuse nested jit traces, paired rotations | 1.771 → .469 | 3.398 → 2.633 | 9720 → 9724 |
+
+Each comparison uses the latest preceding measurement with the same input.
+They are incremental observations, not additive estimates. The Taylor chain
+initially traced more slowly. Reusing nested traces adds call equations.
+Even the original paired solve compiled in 15.42 s in one pass and 27.05 s
+in another. Use several runs before setting time budgets.

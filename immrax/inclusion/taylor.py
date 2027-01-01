@@ -97,10 +97,6 @@ def _ipow3(x: Interval) -> Interval:
     return Interval(x.lower**3, x.upper**3)
 
 
-def _isum(x: Interval, axis=None) -> Interval:
-    return Interval(jnp.sum(x.lower, axis=axis), jnp.sum(x.upper, axis=axis))
-
-
 def _zero_interval(value) -> Interval:
     value = jnp.asarray(value)
     zero = jnp.zeros_like(value)

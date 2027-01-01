@@ -76,22 +76,6 @@ def natif(
 
     return wrapped
 
-def _has_nan(x):
-    if isinstance(x, Interval):
-        return jnp.any(jnp.isnan(x.lower)) | jnp.any(jnp.isnan(x.upper))
-    elif isinstance(x, (jax.Array, jnp.ndarray)):
-        return jnp.any(jnp.isnan(x))
-    else:
-        return False
-
-def _has_inf(x):
-    if isinstance(x, Interval):
-        return jnp.any(jnp.isinf(x.lower)) | jnp.any(jnp.isinf(x.upper))
-    elif isinstance(x, (jax.Array, jnp.ndarray)):
-        return jnp.any(jnp.isinf(x))
-    else:
-        return False
-
 def natif_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list[Any]:
     def read(v: Atom) -> Any:
         return v.val if isinstance(v, Literal) else env[v]
@@ -105,32 +89,17 @@ def natif_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list
     safe_map(write, jaxpr.constvars, consts)
     safe_map(write, jaxpr.invars, args)
     lu = last_used(jaxpr)
-    for i, eqn in enumerate(jaxpr.eqns):
+    for eqn in jaxpr.eqns:
         subfuns, bind_params = eqn.primitive.get_bind_params(eqn.params)
         name_stack = source_info_util.current_name_stack() + eqn.source_info.name_stack
         traceback = eqn.source_info.traceback if propagate_source_info else None
         with source_info_util.user_context(traceback, name_stack=name_stack):
             invars = safe_map(read, eqn.invars)
-            if any([isinstance(read(iv), Interval) for iv in eqn.invars]):
+            if any(isinstance(value, Interval) for value in invars):
                 try:
                     ans = inclusion_registry[eqn.primitive](
                         *subfuns, *invars, **bind_params
                     )
-                    # if eqn.primitive.multiple_results:
-                    #     bad = any(bool(_has_nan(a)) for a in ans)
-                    #     bad |= any(bool(_has_inf(a)) for a in ans)
-                    # else:
-                    #     bad = bool(_has_nan(ans))
-                    #     bad |= bool(_has_inf(ans))
-
-                    # if bad:
-                    #     print("\n[NAN/inf DETECTED]")
-                    #     print("primitive:", eqn.primitive, "id:", i)
-                    #     print("invars:")
-                    #     for k, v in enumerate(invars):
-                    #         print(f"  arg{k}:", v)
-                    #     print("out:", ans)
-                    #     raise FloatingPointError(f"NaN/inf detected after primitive {eqn.primitive} (id: {i})")
                 except KeyError:
                     raise NotImplementedError(
                         f"{eqn.primitive} not in inclusion_registry"
@@ -508,18 +477,11 @@ _add_passthrough_to_registry(lax.split_p)
 _add_passthrough_to_registry(lax.squeeze_p)
 _add_passthrough_to_registry(lax.transpose_p)
 _add_passthrough_to_registry(lax.concatenate_p)
-_add_passthrough_to_registry(lax.scatter_p)
 _add_passthrough_to_registry(lax.scatter_add_p)
 _add_passthrough_to_registry(lax.scatter_max_p)
 _add_passthrough_to_registry(lax.scatter_min_p)
-if hasattr(lax, "select_p"):
-    _add_passthrough_to_registry(lax.select_p)
-if hasattr(lax, "select_n_p"):
-    _add_passthrough_to_registry(lax.select_n_p)
 _add_passthrough_to_registry(lax.iota_p)
 _add_passthrough_to_registry(lax.stop_gradient_p)
-_add_passthrough_to_registry(lax.eq_p)
-_add_passthrough_to_registry(lax.convert_element_type_p)
 _add_passthrough_to_registry(lax.reduce_max_p)
 _add_passthrough_to_registry(lax.reduce_min_p)
 _add_passthrough_to_registry(lax.max_p)
@@ -529,17 +491,6 @@ _add_passthrough_to_registry(lax.reduce_sum_p)
 _add_passthrough_to_registry(lax.reduce_and_p)
 _add_passthrough_to_registry(lax.reduce_or_p)
 _add_passthrough_to_registry(lax.pad_p)
-_add_passthrough_to_registry(lax.ne_p)
-_add_passthrough_to_registry(lax.lt_p)
-_add_passthrough_to_registry(lax.lt_to_p)
-_add_passthrough_to_registry(lax.le_p)
-_add_passthrough_to_registry(lax.gt_p)
-_add_passthrough_to_registry(lax.ge_p)
-
-_add_passthrough_to_registry(lax.and_p)
-_add_passthrough_to_registry(lax.or_p)
-_add_passthrough_to_registry(lax.not_p)
-
 _add_passthrough_to_registry(debug_callback_p)
 
 inclusion_registry[lax.argmin_p] = _inclusion_argmin_p
@@ -549,32 +500,6 @@ inclusion_registry[lax.dynamic_slice_p] = _inclusion_dynamic_slice_p
 inclusion_registry[lax.gather_p] = _inclusion_gather_p
 inclusion_registry[lax.scatter_p] = _inclusion_scatter_p
 
-"""
-TODO: Handle higher order primitives
-
-natif_jaxpr should be thought of as an interpreter.
-    - evaluates a jaxpr with interval arguments
-    - uses the inclusion functions from the inclusion_registry
-it cannot currently handle higher order primitives like scan, pjit
-    - These HO primitives trace a jaxpr as their evaluation.
-    - We can use natif_jaxpr to handle the jaxpr subexpression.
-    - The inputs and outputs to the HO primitive itself are not correctly being handled.
-Option 1:
-    - make 'inclusion functions' which lowers intervals to pytrees and call the sub jaxpr with the proper conversions.
-    - downside: this would be needed for each HO primitive.
-Option 2:
-    - handle them in a more principled manner, maybe during the tracing step
-    - when we trace, we can also extract from the pytree which nodes will be intervals
-    - somehow, if we see a HO primitive, perhaps changing the inputs will suffice
-    - downside: requires more work to understand how to do this.
-
-In principle, the only problem is the inputs to the HO primitive are not jax types
-Natively, we cannot pass in pytrees like we are trying here.
-"""
-
-# Some higher order primitives
-
-
 def _inclusion_pjit_p(*args, **bind_params) -> Interval:
     """For now, this ignores a pjit_p and returns the evaluation of the jaxpr."""
     # TODO: Do we need to implement consts here?
@@ -583,12 +508,6 @@ def _inclusion_pjit_p(*args, **bind_params) -> Interval:
         bind_jaxpr = bind_jaxpr.jaxpr
     return natif_jaxpr(bind_jaxpr, [], *args)
 
-
-# def _inclusion_pjit_p(*args, **bind_params):
-#     bind_jaxpr = bind_params["jaxpr"]
-#     if isinstance(bind_jaxpr, jax.extend.core.ClosedJaxpr):
-#         return natif_jaxpr(bind_jaxpr.jaxpr, bind_jaxpr.consts, *args)
-#     return natif_jaxpr(bind_jaxpr, [], *args)
 
 inclusion_registry[jax._src.pjit.jit_p] = _inclusion_pjit_p
 
@@ -1443,25 +1362,6 @@ Interval.__matmul__ = jit(natif(jnp.matmul))
 
 
 # Cholesky decomposition
-def _manual_cholesky(A):
-    """
-    Computes the Cholesky decomposition of a symmetric positive definite matrix A using Python for loops.
-    Returns lower-triangular matrix L such that A = L @ L.T
-    """
-    A = 0.5 * (A + A.T)  # Ensure symmetry
-    n = A.shape[0]
-    L = jnp.zeros_like(A)
-    for i in range(n):
-        for j in range(i + 1):
-            s = jnp.sum(L[i, :j] * L[j, :j])
-            val = jnp.where(i == j, jnp.sqrt(A[i, i] - s), (A[i, j] - s) / L[j, j])
-            # if i == j:
-            #     val = jnp.sqrt(A[i, i] - s)
-            # else:
-            #     val = (A[i, j] - s) / L[j, j]
-            L = L.at[i, j].set(val)
-    return L
-
 def _manual_cholesky_masked_scan(A):
     A = 0.5 * (A + A.T)  # Ensure symmetry
     n = A.shape[0]

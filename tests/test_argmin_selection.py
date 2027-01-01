@@ -169,3 +169,13 @@ def test_index_cast_keeps_every_scatter_destination():
     for sample in -jnp.eye(3):
         value = place(sample)
         assert jnp.all((result.lower <= value) & (value <= result.upper))
+
+
+def test_scatter_independent_rows_can_have_different_winners():
+    def write(scores):
+        return jnp.zeros(2).at[jnp.argmin(scores, axis=1)].set(1.)
+
+    scores = jnp.array([[0., 1.], [1., 0.]])
+    result = irx.natif(write)(irx.interval(scores))
+    np.testing.assert_array_equal(result.lower, write(scores))
+    np.testing.assert_array_equal(result.upper, write(scores))

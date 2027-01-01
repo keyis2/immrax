@@ -406,11 +406,16 @@ def _inclusion_gather_p(operand, start_indices, **kwargs):
 
 
 def _inclusion_scatter_p(operand, scatter_indices, updates, **kwargs):
-    """Propagate retained finite index choices through replacement scatter."""
+    """Propagate a single finite choice through replacement scatter.
+
+    Distinct score rows can select different destinations. Intersecting
+    their winner masks along one shared scenario axis misses combinations.
+    For multiple indices use the public hull and the fixed-index guard.
+    """
     operand = interval(operand)
     updates = interval(updates)
     discrete = _discrete_enclosure(scatter_indices)
-    if discrete is None:
+    if discrete is None or scatter_indices.size > 1:
         return _make_inclusion_passthrough_p(lax.scatter_p)(
             operand, scatter_indices, updates, **kwargs
         )

@@ -1,0 +1,240 @@
+diff --git a/immrax/inclusion/nif.py b/immrax/inclusion/nif.py
+index 26fc926..962d1e4 100644
+--- a/immrax/inclusion/nif.py
++++ b/immrax/inclusion/nif.py
+@@ -1,3 +1,4 @@
++import math
+ from functools import wraps
+ from typing import Any, Callable, Sequence
+ 
+@@ -273,6 +274,9 @@ def _inclusion_argminmax_p(x, *, axes, index_dtype, is_min):
+     )
+     out_lower, out_upper = _masked_hull(values, values, candidate_mask)
+     out = Interval(out_lower, out_upper)
++    # Different rows need not have a common winning label.
++    if out.size != 1:
++        return out
+     return _with_discrete_enclosure(
+         out, values, values, candidate_mask, object(), tighten=False
+     )
+@@ -307,81 +311,70 @@ def _inclusion_broadcast_in_dim_p(x, **kwargs):
+ 
+ 
+ def _inclusion_dynamic_slice_p(operand, *start_indices, **kwargs):
+-    """Hull slices over the finite index choices retained by argmin/argmax."""
+-    operand = interval(operand)
+-    uncertain = [
+-        (i, _discrete_enclosure(index))
+-        for i, index in enumerate(start_indices)
+-        if _discrete_enclosure(index) is not None
+-    ]
+-    if len(uncertain) != 1:
+-        return _make_inclusion_passthrough_p(lax.dynamic_slice_p)(
+-            operand, *start_indices, **kwargs
+-        )
+-
+-    uncertain_position, discrete = uncertain[0]
+-    if discrete.lower.ndim != 1:
++    discrete = [d for i in start_indices if (d := _discrete_enclosure(i)) is not None]
++    if len(discrete) == 1 and discrete[0].lower.ndim != 1:
+         raise NotImplementedError(
+             "dynamic_slice currently supports scalar argmin/argmax indices"
+         )
+-
+-    scenario_lowers = []
+-    scenario_uppers = []
+-    for scenario in range(discrete.lower.shape[-1]):
+-        starts = [
+-            index.lower if isinstance(index, Interval) else index
+-            for index in start_indices
+-        ]
+-        starts[uncertain_position] = discrete.lower[scenario]
+-        scenario_lowers.append(
+-            lax.dynamic_slice_p.bind(operand.lower, *starts, **kwargs)
+-        )
+-        scenario_uppers.append(
+-            lax.dynamic_slice_p.bind(operand.upper, *starts, **kwargs)
+-        )
+-
+-    lower = jnp.moveaxis(jnp.stack(scenario_lowers), 0, -1)
+-    upper = jnp.moveaxis(jnp.stack(scenario_uppers), 0, -1)
+-    mask = jnp.broadcast_to(discrete.mask, lower.shape)
+-    out = Interval(lower[..., 0], upper[..., 0])
+-    return _with_discrete_enclosure(out, lower, upper, mask, discrete.source)
++    return _index_read(lax.dynamic_slice_p, operand, start_indices, kwargs)
+ 
+ 
+ def _inclusion_gather_p(operand, start_indices, **kwargs):
+-    """Hull gather results over retained finite index choices."""
+-    operand = interval(operand)
+-    discrete = _discrete_enclosure(start_indices)
+-    if discrete is None:
+-        return _make_inclusion_passthrough_p(lax.gather_p)(
+-            operand, start_indices, **kwargs
+-        )
+-
+-    scenario_lowers = []
+-    scenario_uppers = []
+-    for scenario in range(discrete.lower.shape[-1]):
+-        indices = discrete.lower[..., scenario]
+-        scenario_lowers.append(lax.gather_p.bind(operand.lower, indices, **kwargs))
+-        scenario_uppers.append(lax.gather_p.bind(operand.upper, indices, **kwargs))
+-
+-    lower = jnp.moveaxis(jnp.stack(scenario_lowers), 0, -1)
+-    upper = jnp.moveaxis(jnp.stack(scenario_uppers), 0, -1)
+-    # Gather output positions inherit the candidate mask of the corresponding
+-    # index position.  Broadcasting handles scalar and common advanced-index
+-    # forms; if JAX produces a more exotic layout, conservatively retain all
+-    # enumerated scenarios.
+-    try:
+-        # The penultimate dimension is gather's index-vector dimension; all
+-        # components of an index vector must belong to the same scenario.
+-        candidate_mask = (
+-            jnp.all(discrete.mask, axis=-2)
+-            if discrete.mask.ndim >= 2
+-            else discrete.mask
+-        )
+-        mask = jnp.broadcast_to(candidate_mask, lower.shape)
+-    except ValueError:
+-        mask = jnp.ones_like(lower, dtype=jnp.bool_)
+-    out = Interval(lower[..., 0], upper[..., 0])
+-    return _with_discrete_enclosure(out, lower, upper, mask, discrete.source)
++    return _index_read(lax.gather_p, operand, (start_indices,), kwargs)
++
++
++def _index_read(primitive, operand, indices, params):
++    """Bind fixed addresses exactly. A varying address can select any cell."""
++    positions = [k for k, i in enumerate(indices) if isinstance(i, Interval)]
++    read = _make_inclusion_passthrough_p(primitive)
++    if not positions:
++        return read(operand, *indices, **params)
++
++    data = interval(operand)
++    if not data.size:
++        raise NotImplementedError("uncertain read from empty operand")
++    lo, hi = jnp.min(data.lower), jnp.max(data.upper)
++    if primitive is lax.gather_p:
++        # Dummy addresses for unselected branches may repeat.
++        params = dict(params, unique_indices=False, indices_are_sorted=False)
++    mode = params.get("mode")
++    if mode == lax.GatherScatterMode.FILL_OR_DROP:
++        fill = params["fill_value"]
++        if fill is None or not math.isfinite(fill):
++            raise NotImplementedError("uncertain gather needs a finite fill")
++        fill = jnp.asarray(fill, dtype=data.dtype)
++        lo, hi = jnp.minimum(lo, fill), jnp.maximum(hi, fill)
++    elif mode not in (None, lax.GatherScatterMode.PROMISE_IN_BOUNDS,
++                      lax.GatherScatterMode.CLIP):
++        raise NotImplementedError("unsupported uncertain gather mode")
++
++    def one(starts, live):
++        point = live
++        for k in positions:
++            point = point & jnp.all(starts[k].lower == starts[k].upper)
++        # Do not submit speculative addresses for dead or non-point slots.
++        address = [jnp.where(point, i.lower, 0) if isinstance(i, Interval) else i
++                   for i in starts]
++        result = read(data, *address, **params)
++        return Interval(jnp.where(point, result.lower, lo),
++                        jnp.where(point, result.upper, hi))
++
++    k = positions[0]
++    d = _discrete_enclosure(indices[k])
++    if d is None or len(positions) != 1:
++        return one(indices, True)
++
++    # A scalar winner has one mask for the whole address, independent of
++    # gather output layout. Discard provenance after taking the union.
++    live = jnp.all(d.mask, axis=tuple(range(d.mask.ndim - 1)))
++    starts = list(indices)
++    results = []
++    for s in range(d.lower.shape[-1]):
++        starts[k] = Interval(d.lower[..., s], d.upper[..., s])
++        results.append(one(starts, live[s]))
++    lower = jnp.stack([r.lower for r in results], axis=-1)
++    upper = jnp.stack([r.upper for r in results], axis=-1)
++    return Interval(*_masked_hull(lower, upper, live))
+ 
+ 
+ def _inclusion_scatter_p(operand, scatter_indices, updates, **kwargs):
+@@ -667,15 +660,28 @@ def _inclusion_cond_p(index, *args, **bind_params):
+ inclusion_registry[lax.cond_p] = _inclusion_cond_p
+ 
+ 
++def _widen_integer(lo, hi, unsafe):
++    limits = jnp.iinfo(lo.dtype)
++    return Interval(jnp.where(unsafe, jnp.full_like(lo, limits.min), lo),
++                    jnp.where(unsafe, jnp.full_like(hi, limits.max), hi))
++
++
++def _offset_bounds(xl, xu, yl, yu):
++    lo, hi = xl + yl, xu + yu
++    if not jnp.issubdtype(lo.dtype, jnp.integer):
++        return Interval(lo, hi)
++
++    def wraps(x, y, z):
++        return ((y > 0) & (z < x)) | ((y < 0) & (z > x))
++
++    overflow = wraps(xl, yl, lo) | wraps(xu, yu, hi)
++    return _widen_integer(lo, hi, overflow & ((xl != xu) | (yl != yu)))
++
++
+ def _inclusion_add_p(x: Interval, y: Interval) -> Interval:
+-    if isinstance(x, Interval) and isinstance(y, Interval):
+-        out = Interval(x.lower + y.lower, x.upper + y.upper)
+-    elif isinstance(x, Interval):
+-        out = Interval(x.lower + y, x.upper + y)
+-    elif isinstance(y, Interval):
+-        out = Interval(x + y.lower, x + y.upper)
+-    else:
++    if not isinstance(x, Interval) and not isinstance(y, Interval):
+         return x + y
++    out = _offset_bounds(*_comparison_bounds(x, y))
+ 
+     x_discrete = _discrete_enclosure(x)
+     y_discrete = _discrete_enclosure(y)
+@@ -696,10 +702,11 @@ def _inclusion_add_p(x: Interval, y: Interval) -> Interval:
+         return out
+     xl, xu, xm = x_scenarios
+     yl, yu, ym = y_scenarios
++    sums = _offset_bounds(xl, xu, yl, yu)
+     return _with_discrete_enclosure(
+         out,
+-        xl + yl,
+-        xu + yu,
++        sums.lower,
++        sums.upper,
+         jnp.logical_and(xm, ym),
+         discrete.source,
+     )
+@@ -898,7 +905,29 @@ def _inclusion_not_p(x) -> Interval:
+ 
+ 
+ def _inclusion_convert_element_type_p(x, **kwargs) -> Interval:
+-    out = _make_inclusion_passthrough_p(lax.convert_element_type_p)(x, **kwargs)
++    cast = _make_inclusion_passthrough_p(lax.convert_element_type_p)
++    dst = kwargs["new_dtype"]
++    if isinstance(x, Interval) and jnp.issubdtype(x.dtype, jnp.integer):
++        if dst == jnp.bool_:
++            return Interval((x.lower > 0) | (x.upper < 0),
++                            (x.lower != 0) | (x.upper != 0))
++        if jnp.issubdtype(dst, jnp.integer):
++            src, target = jnp.iinfo(x.dtype), jnp.iinfo(dst)
++            d = _discrete_enclosure(x)
++            bounds = x if d is None else Interval(d.lower, d.upper)
++            lo, hi = bounds.lower, bounds.upper
++            # Compare only against thresholds representable in the source.
++            outside = jnp.zeros_like(lo, dtype=bool)
++            if target.min > src.min:
++                outside |= lo < target.min
++            if target.max < src.max:
++                outside |= hi > target.max
++            out = cast(bounds, **kwargs)
++            out = _widen_integer(out.lower, out.upper, (lo > hi) | ((lo != hi) & outside))
++            if d is not None:
++                return _with_discrete_enclosure(out, out.lower, out.upper, d.mask, d.source)
++            return out
++    out = cast(x, **kwargs)
+     if isinstance(x, Interval):
+         out = _copy_predicate_metadata(out, x)
+     return out

@@ -5,7 +5,6 @@ from typing import Callable
 import jax
 import jax.numpy as jnp
 
-from linrax import linprog
 from immrax.inclusion import Interval, icopy, interval
 from immrax.utils import angular_sweep, null_space
 
@@ -27,6 +26,8 @@ class LinProgRefinement(Refinement):
         super().__init__()
 
     def get_refine_func(self) -> Callable[[Interval], Interval]:
+        from linrax import linprog
+
         A_ub = jnp.vstack((self.H, -self.H))
 
         def var_refine(idx: int, ret: Interval) -> Interval:

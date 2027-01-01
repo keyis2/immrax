@@ -1,0 +1,121 @@
+"""Focused CPU probes. Run python -m review.staging.regression from the root."""
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from immrax.inclusion import Interval, PairedQuadratic, QuadraticPolynomial, natif, pqif, tmif
+from immrax.inclusion.paired_quadratic import pair_range
+from immrax.inclusion.taylor import TaylorModel, normalized_taylor_seed, taylor_range
+
+
+def abstract(transform, lo, hi):
+    if transform is natif:
+        return Interval(lo, hi)
+    seed = normalized_taylor_seed(lo, hi)
+    if transform is tmif:
+        return seed
+    p = QuadraticPolynomial(seed.constant, seed.linear, seed.quadratic)
+    return PairedQuadratic(p, p)
+
+
+def box(value):
+    if isinstance(value, TaylorModel):
+        return taylor_range(value)
+    if isinstance(value, PairedQuadratic):
+        assert jnp.all(value.valid)
+        return pair_range(value)
+    return value if isinstance(value, Interval) else Interval(value, value)
+
+
+def same(left, right):
+    assert jax.tree.structure(left) == jax.tree.structure(right)
+    for x, y in zip(jax.tree.leaves(left), jax.tree.leaves(right), strict=True):
+        assert jnp.shape(x) == jnp.shape(y) and jnp.array_equal(x, y), (x, y)
+
+
+def recurrence(x, *, length, reverse, no_xs, lag, explicit=False):
+    a, b = x[0], x[1]
+
+    def step(carry, z):
+        p, (q,) = carry
+        v = p + a + (b if no_xs else z)
+        return (v, (p,)), (v + b, p if lag else v + q)
+
+    state = (0., (1.,))
+    if not explicit:
+        return lax.scan(step, state, None if no_xs else x[:length],
+                        length=length, reverse=reverse)
+    # Keep the unchanged one-step lag as an array in the filtered trace.
+    state = jax.tree.map(jnp.asarray, state)
+    rows = [None] * length
+    for i in reversed(range(length)) if reverse else range(length):
+        state, rows[i] = step(state, None if no_xs else x[i])
+    return state, tuple(jnp.stack(col) for col in zip(*rows))
+
+
+def check_scan(transform, length, reverse=False, no_xs=False, lag=False):
+    lo = jnp.array([1., -2., 4., 3.])
+    hi = lo + .5
+    arg = abstract(transform, lo, hi)
+
+    def run(x, explicit=False):
+        return recurrence(x, length=length, reverse=reverse, no_xs=no_xs,
+                          lag=lag, explicit=explicit)
+
+    scan, = (e for e in jax.make_jaxpr(run)(lo).jaxpr.eqns if e.primitive is lax.scan_p)
+    assert scan.params["num_consts"] == 2 and scan.params["num_carry"] == 2
+    outputs = transform(run)(arg)
+    if length:
+        same(outputs, transform(lambda x: run(x, True))(arg))
+    for sample in (lo, (lo + hi) / 2, hi, lo + jnp.array([.5, 0., .25, .5])):
+        actual = jax.tree.leaves(run(sample))
+        if length:
+            same(actual, jax.tree.leaves(run(sample, True)))
+        for out, point in zip(outputs, actual, strict=True):
+            bounds = box(out)
+            assert jnp.shape(bounds.lower) == jnp.shape(point)
+            assert jnp.all((bounds.lower <= point) & (point <= bounds.upper))
+
+
+def check_closed(transform):
+    gain = jnp.array([2., 3.])
+    offset = jnp.array([4., 5.])
+
+    @jax.jit
+    def inner(x):
+        return x * gain + offset
+
+    lo = jnp.array([1., 2.])
+    hi = lo + 1
+    eq, = jax.make_jaxpr(inner)(lo).jaxpr.eqns
+    assert len(eq.params["jaxpr"].consts) == 2
+    same(box(transform(inner)(abstract(transform, lo, hi))), Interval(inner(lo), inner(hi)))
+
+
+def main():
+    failures = []
+    for transform in (natif, tmif, pqif):
+        for label, check in [
+            ("closed", check_closed),
+            ("zero", lambda t: check_scan(t, 0, reverse=True)),
+            ("one", lambda t: check_scan(t, 1)),
+            ("reverse", lambda t: check_scan(t, 4, reverse=True)),
+            ("no-xs", lambda t: check_scan(t, 4, no_xs=True)),
+            ("lag", lambda t: check_scan(t, 4, lag=True)),
+            ("reverse-lag", lambda t: check_scan(t, 4, reverse=True, lag=True)),
+        ]:
+            try:
+                check(transform)
+            except Exception as exc:
+                failures.append((transform.__name__, label))
+                print(*failures[-1], type(exc).__name__, str(exc).split("\n")[0][:160])
+            else:
+                print(transform.__name__, label, "ok")
+    if failures:
+        raise SystemExit(f"{len(failures)} failed")
+
+
+if __name__ == "__main__":
+    jax.config.update("jax_enable_x64", True)
+    main()

@@ -14,3 +14,21 @@ Call change `bad2e4b8dea80829f2a7540b314bf71d44407f2e` against `03646dda4a09d5bf
 | Liveness and reuse | Taylor and paired already retained effects and their dependencies. | Walk backward from nonliteral outputs, preserve effects, restore order. Count only live pure jit sites sharing a ClosedJaxpr. Fresh jit wrappers per interpretation, pass current values. JAX specializes on trees and array signatures including weak types. |
 | Recurrence | Point carries can gain uncertainty over several steps. | Peel changing trees in execution order. Preserve carry and infer empty stacks at zero. Align reverse ys by input index. Check shapes, dtypes and weak scalar promotion separately from tree equality. |
 | Representation | Python rules can inspect extra attributes. | Interval endpoints, Taylor coefficients/remainder and paired coefficients/validity are leaves. Natural discrete choices and predicate domains with source identity are outside the tree. Scan checks _discrete_enclosure and _true_domain on carries only. Neither generic tree operations nor jit promise to transport arbitrary attributes. |
+
+## Scan probes
+
+Run `python -m review.staging.regression` with FP64 (set in the entry point).
+A nested two-leaf carry starts at weak scalars 0 and 1. Two captured inputs
+are scan constants. The first leaf gains uncertainty immediately, the second
+one step later. Compare all nonempty outputs leaf-for-leaf with Python steps
+and check four concrete inputs, including a mixed corner, with exact dyadic
+arithmetic. At zero check the unchanged state and both empty stack shapes.
+A separate nested jit captures two arrays in its closed jaxpr.
+
+* 402e6c9 failed 16/21. Natural failed closed constants and empty outputs
+  (safe_map arity) and both mixed stacks. All twelve model scans were unsupported.
+* bad2e4b passed 17/21 including all natural cases, both constants tests,
+  zero, one, reverse and no-xs. Emitting the old first carry as a y mixes
+  a point with later models. Both Taylor and paired fail forward (stack
+  TypeError) and reverse (tree mismatch ValueError). The shared join promotes
+  only Interval. This is incomplete new support, not a loss of old model support.

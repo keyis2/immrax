@@ -519,84 +519,66 @@ inclusion_registry[jax._src.pjit.jit_p] = _inclusion_pjit_p
 inclusion_registry[lax.scan_p] = partial(scan, natif_jaxpr)
 
 
-def _inclusion_while_p(*args, **bind_params):
-    cond_jaxpr = bind_params["cond_jaxpr"]
-    body_jaxpr = bind_params["body_jaxpr"]
-    if isinstance(cond_jaxpr, jax.extend.core.ClosedJaxpr):
-        cond_consts = list(cond_jaxpr.consts)
-        cond_jaxpr = cond_jaxpr.jaxpr
+def _top_if(mask, x):
+    """Full real, integer or Boolean range wherever the result is unknown."""
+    if x.dtype == jnp.bool_:
+        low, high = False, True
+    elif jnp.issubdtype(x.dtype, jnp.integer):
+        info = jnp.iinfo(x.dtype)
+        low, high = info.min, info.max
     else:
-        cond_consts = []
-    if isinstance(body_jaxpr, jax.extend.core.ClosedJaxpr):
-        body_consts = list(body_jaxpr.consts)
-        body_jaxpr = body_jaxpr.jaxpr
-    else:
-        body_consts = []
+        low, high = -jnp.inf, jnp.inf
+    return Interval(jnp.where(mask, jnp.full_like(x.lower, low), x.lower),
+                    jnp.where(mask, jnp.full_like(x.upper, high), x.upper))
 
-    cond_nconsts = bind_params["cond_nconsts"]
-    body_nconsts = bind_params["body_nconsts"]
-    cond_consts_from_args = list(args[:cond_nconsts])
-    body_consts_from_args = list(args[cond_nconsts:cond_nconsts + body_nconsts])
-    carry = list(args[cond_nconsts + body_nconsts:])
 
-    if len(cond_consts) == 0:
-        cond_consts = cond_consts_from_args
-    if len(body_consts) == 0:
-        body_consts = body_consts_from_args
-    carry = [x if isinstance(x, Interval) else interval(x) for x in carry]
+def _inclusion_while_p(*args, cond_jaxpr, body_jaxpr, cond_nconsts, body_nconsts, **_):
+    """Iterate only while every state continues.
 
-    def cond_fun(carry):
-        out = natif_jaxpr(cond_jaxpr, [], *cond_consts, *carry)[0]
-        return out.lower if isinstance(out, Interval) else out
+    At a definite exit the current enclosure suffices. A mixed guard
+    allows arbitrarily many further steps on a subset, so the current
+    state alone is insufficient and every carry component must widen.
+    """
+    start = cond_nconsts + body_nconsts
+    initial = tuple(map(interval, args[start:]))
 
-    def body_fun(carry):
-        return tuple(x if isinstance(x, Interval) else interval(x)
-                     for x in natif_jaxpr(body_jaxpr, [], *body_consts, *carry))
+    def guard(carry):
+        out, = natif_jaxpr(cond_jaxpr.jaxpr, cond_jaxpr.consts,
+                           *args[:cond_nconsts], *carry)
+        return interval(out)
 
-    return list(lax.while_loop(cond_fun, body_fun, tuple(carry)))
+    def body(carry):
+        out = natif_jaxpr(body_jaxpr.jaxpr, body_jaxpr.consts,
+                          *args[cond_nconsts:start], *carry)
+        return tuple(map(interval, out))
+
+    result = lax.while_loop(lambda state: guard(state).lower, body, initial)
+    uncertain = guard(result).upper
+    return [_top_if(uncertain, value) for value in result]
 
 
 inclusion_registry[lax.while_p] = _inclusion_while_p
 
 
-def _inclusion_cond_p(index, *args, **bind_params):
-    branches = bind_params["branches"]
-    index = index.lower if isinstance(index, Interval) else index
+def _inclusion_cond_p(index, *args, branches, **_):
+    """Each concrete selector chooses one feasible branch, so hull those outputs."""
+    outputs = [natif_jaxpr(b.jaxpr, b.consts, *args) for b in branches]
 
-    branch_outs = []
-    for branch in branches:
-        if isinstance(branch, jax.extend.core.ClosedJaxpr):
-            consts = list(branch.consts)
-            branch_jaxpr = branch.jaxpr
-        else:
-            consts = []
-            branch_jaxpr = branch
-        branch_outs.append(tuple(natif_jaxpr(branch_jaxpr, [], *consts, *args)))
+    def select(cases):
+        if not isinstance(index, Interval) and not any(isinstance(x, Interval) for x in cases):
+            return lax.select_n(index, *cases)
+        boxes = list(map(interval, cases))
+        selector = interval(index)
+        lo = lax.select_n(selector.lower, *(x.lower for x in boxes))
+        hi = lax.select_n(selector.lower, *(x.upper for x in boxes))
+        if isinstance(index, Interval):
+            for i, box in enumerate(boxes[1:], 1):
+                feasible = (selector.lower < i) & (i <= selector.upper)
+                lo = jnp.where(feasible, jnp.minimum(lo, box.lower), lo)
+                hi = jnp.where(feasible, jnp.maximum(hi, box.upper), hi)
+        return Interval(lo, hi)
 
-    def _select(*xs):
-        if any(isinstance(x, Interval) for x in xs):
-            xs = [interval(x) for x in xs]
-
-            def _lower(x):
-                while isinstance(x, Interval):
-                    x = x.lower
-                return x
-
-            def _upper(x):
-                while isinstance(x, Interval):
-                    x = x.upper
-                return x
-
-            return Interval(
-                lax.select_n(index, *[_lower(x) for x in xs]),
-                lax.select_n(index, *[_upper(x) for x in xs]),
-            )
-        return lax.select_n(index, *xs)
-
-    return [
-        jax.tree_util.tree_map(_select, *out_group, is_leaf=lambda x: isinstance(x, Interval))
-        for out_group in zip(*branch_outs)
-    ]
+    return [select(cases) for cases in zip(*outputs)]
 
 
 inclusion_registry[lax.cond_p] = _inclusion_cond_p
@@ -839,6 +821,10 @@ def _inclusion_convert_element_type_p(x, **kwargs) -> Interval:
     *after* the cast includes every choice even for a narrowing conversion.
     Casting just the two hull endpoints loses interior destinations.
     """
+    if kwargs["new_dtype"] == jnp.bool_:
+        # Nonzero is certain only outside zero, and possible unless both
+        # endpoints are zero. Endpoint casts alone miss interior zero.
+        return Interval((x.lower > 0) | (x.upper < 0), (x.lower != 0) | (x.upper != 0))
     out = _make_inclusion_passthrough_p(lax.convert_element_type_p)(x, **kwargs)
     choices = _discrete_enclosure(x)
     if (choices is not None and jnp.issubdtype(x.dtype, jnp.integer)
@@ -1161,11 +1147,12 @@ inclusion_registry[lax.asin_p] = _inclusion_asin_p
 
 
 def _inclusion_sqrt_p(x: Interval, accuracy=None) -> Interval:
-    ol = jnp.where((x.lower < 0), -jnp.inf, jnp.sqrt(x.lower))
-    ou = jnp.where((x.lower < 0), -jnp.inf, jnp.sqrt(x.upper))
-    # ol = jnp.where((x.lower < 0), 0, jnp.sqrt(x.lower))
-    # ou = jnp.where((x.lower < 0), 0, jnp.sqrt(x.upper))
-    return Interval(ol, ou)
+    """Monotone on its domain. Use top if the box extends below 0,
+    since the valid part can still have finite values.
+    """
+    outside = x.lower < 0
+    return Interval(jnp.where(outside, -jnp.inf, jnp.sqrt(x.lower)),
+                    jnp.where(outside, jnp.inf, jnp.sqrt(x.upper)))
 
 
 inclusion_registry[lax.sqrt_p] = _inclusion_sqrt_p
@@ -1270,17 +1257,25 @@ inclusion_registry[lax.pow_p] = _inclusion_pow_p
 # inclusion_registry[lax.tanh_p] = _inclusion_tanh_p
 _add_passthrough_to_registry(lax.tanh_p)
 
-def _inclusion_log_p(x: Interval, accuracy=None) -> Interval :
-    ol = jnp.where((x.lower < 0), -jnp.inf, jnp.log(x.lower))
-    ou = jnp.where((x.lower < 0), -jnp.inf, jnp.log(x.upper))
-    return Interval(ol, ou)
+def _inclusion_log_p(x: Interval, accuracy=None) -> Interval:
+    """Monotone on its domain. Use top if the box extends below 0,
+    since the valid part can still have finite values.
+    """
+    outside = x.lower < 0
+    return Interval(jnp.where(outside, -jnp.inf, jnp.log(x.lower)),
+                    jnp.where(outside, jnp.inf, jnp.log(x.upper)))
+
 
 inclusion_registry[lax.log_p] = _inclusion_log_p
 
-def _inclusion_log1p_p(x: Interval, accuracy=None) -> Interval :
-    ol = jnp.where((x.lower < -1), -jnp.inf, jnp.log1p(x.lower))
-    ou = jnp.where((x.lower < -1), -jnp.inf, jnp.log1p(x.upper))
-    return Interval(ol, ou)
+def _inclusion_log1p_p(x: Interval, accuracy=None) -> Interval:
+    """Monotone on its domain. Use top if the box extends below -1,
+    since the valid part can still have finite values.
+    """
+    outside = x.lower < -1
+    return Interval(jnp.where(outside, -jnp.inf, jnp.log1p(x.lower)),
+                    jnp.where(outside, jnp.inf, jnp.log1p(x.upper)))
+
 
 inclusion_registry[lax.log1p_p] = _inclusion_log1p_p
 
@@ -1441,6 +1436,11 @@ Interval.__abs__ = _inclusion_abs_p
 
 
 def _inclusion_atan2_p(y: Interval, x: Interval) -> Interval:
+    """Use all angles when crossing the negative x-axis.
+
+    Approaching y=0 with x<0 gives limits of opposite signs at ±pi.
+    On a single open quadrant atan2 is monotone in each coordinate.
+    """
     y = interval(y)
     x = interval(x)
 
@@ -1459,9 +1459,9 @@ def _inclusion_atan2_p(y: Interval, x: Interval) -> Interval:
         # Use a conservative enclosure.
         x_crosses_zero = jnp.logical_and(xl <= 0, xu >= 0)
 
-        # Also be conservative if both x and y intervals contain 0.
+        # The negative horizontal axis is the branch cut.
         y_crosses_zero = jnp.logical_and(yl <= 0, yu >= 0)
-        ambiguous = jnp.logical_and(x_crosses_zero, y_crosses_zero)
+        ambiguous = (xl < 0) & y_crosses_zero
 
         lower = jnp.where(
             jnp.logical_or(x_crosses_zero, ambiguous),

@@ -42,3 +42,17 @@ def test_one_source_interior_extrema_and_linear_case():
     t = jnp.linspace(-1., 1., 257)[:, None]
     y = a*t + q*t*t/2
     assert jnp.all((r.lower <= y) & (y <= r.upper))
+
+
+@pytest.mark.parametrize("function,lo,hi,point", [
+    (lambda x: jax.lax.cond(x > 0, lambda: 1., lambda: 0.), -1., 1., 1.),
+    (lambda x: jax.lax.while_loop(lambda y: y < 1, lambda y: y+1, x), 0., 1., .5),
+    (lambda x: jnp.arctan2(x, -1.), -1., 1., 0.),
+    (lambda x: x.astype(bool), -1., 1., 0.),
+    (jnp.sqrt, -1., 1., 1.),
+    (jnp.log, -1., 1., 1.),
+    (jnp.log1p, -2., 0., 0.),
+])
+def test_interior_and_partial_domains(function, lo, hi, point):
+    box = natif(function)(Interval(jnp.array(lo), jnp.array(hi)))
+    assert box.lower <= function(jnp.array(point)) <= box.upper

@@ -35,7 +35,10 @@ def main():
         package.__path__ = [str(archive / "immrax")]
         sys.modules["immrax"] = package
         import trig
+        import products
         trig.check()
+        products.taylor()
+        products.quadratic()
 
 
 if __name__ == "__main__":

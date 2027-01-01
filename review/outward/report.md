@@ -139,3 +139,96 @@ zeros. Cosine gave [1,1]. These are sampled results on `bad2e4b`.
 No backend trig accuracy bound follows from these observations. An
 endpoint error counts even if another selected bound happens to hide it.
 The old rules can be replayed with argument `31c9d27`.
+
+## Taylor dot and shared kernels
+
+**Derivation.** `taylor.py:1233–1255` is reached via 1357, 1378–1423.
+Without a model it binds the primitive directly (even two control
+intervals have no dedicated dot here). Otherwise each operand moves its
+listed batch then contraction axes to the front, in paired order
+(1194–1204). The untouched value axes keep their order. Singleton insertion
+yields [batch, contract, left free, right free] by broadcasting. Trailing
+source axes stay trailing. Form individual products first, then
+`_reduce_sum` on just the contract block, vmapping primitive sums over
+coefficient source axes and summing R endpoints separately
+(1053–1080, 1183–1191). No contract axes gives the products directly.
+This is neither a promise of sequential accumulation nor of the rounding
+tree of a native dot. Actual model paths read only dimension numbers.
+Even before these changes, preferred element type and dot precision were
+not passed to the multiplies or reductions. FP32 operands requesting
+FP64 gave FP64 points and FP32 models on both revisions.
+
+For P = c + L + Q (Q here denotes the half-weighted form), the retained
+coefficients are cd, da + cb, dA + cB + abᵀ + baᵀ for inputs (c,a,A)
+and (d,b,B). Write J for the second polynomial. `_mul` at 408–451 takes
+interval products of the component ranges. The omitted polynomial is
+L₁Q₂ + (Q₁L₂ + Q₁Q₂). Add P R₂ + (J R₁ + R₁R₂) to this, with each P
+range evaluated as c + (L + Q). Thus **both** crossed terms survive.
+The repeated square (454–481) uses 2LQ + Q² and 2P R + R² with dependent
+squares. These identities follow by expansion for each common z. They
+prove inclusion for finite real operands under enclosing operations.
+
+For a raw point s, J=s and its L,Q,R vanish. Only sP and sR survive.
+Scaling by s ≥ 0 preserves the endpoint order, negative s reverses it
+(70–75,393–405). For models with coefficients all of the same floating
+dtype, ordinary strong point arrays and finite nonexceptional
+intermediates, the old extra products were zeros. The new point cast
+uses `result_type(value,float)`, matching the usual point lift (242–258).
+An Interval is **abstract**, even if degenerate. With a model it is
+promoted through midpoint and endpoint residuals (304–313), including
+converted uncertain masks (1258–1274). No mask rounding to a point is
+justified. Source mismatches still raise.
+
+**Concrete checks** in `products.py` on baseline and proposal, exact
+comparisons with no tolerance.
+
+* For (c,a,A,R) = (2,1,−2,[−1,2]) and (−3,2,2,[−2,1]), the result is
+  (−6,1,14,[−24,13]). For the two-row model with c=(2,−3), a=(1,−2),
+  A=(−2,4), R=([−1,2],[3,5]), dot with (−2,3) on either side gives
+  (−13,−8,16,[5,17]). A comparison mask on the box [−2,2] × [1,3]
+  gives 2 + z₁ + z₂ + [−1,1]. Two permuted batch axes with two
+  contractions and a separate outer product matched independent exact
+  small integer contractions. Paired row validity reduced to [true,false].
+* **New dtype discrepancy.** Public `TaylorModel` checks shapes only.
+  Take FP64 c=(1,1), FP32 a=(1,2⁻²⁴)ᵀ, zero FP32 Q,R, raw FP32
+  s=(1,1), one source. Use `tmif` on `lax.dot_general` contracting axis
+  zero. Old `taylor.py:1285–1300` lifts s. Adding its zero linear term
+  times c promotes the individual products to FP64 **before** summing,
+  giving 1.0000000596046448. The shortcut sums in FP32 and returns 1.
+  At z=1 the upper fiber is 3, short by 5.960464477539063e−8. Explicitly
+  lifting the same point restores the old result. Ordinary homogeneous
+  FP64 seeds do not exercise this promotion difference.
+* **Inherited FP64 error.** Dot two length-one constants 1+2⁻⁵²,
+  one lifted and one raw. The real product exceeds 1+2⁻⁵¹ by 2⁻¹⁰⁴
+  (4.9303806576e−32), R stays zero. Duplicate a single normalized
+  [−1,1] seed and dot with (1,2⁻⁵³). At z=1 the linear coefficient
+  rounds to 1 with zero R, short by 1.1102230246251565e−16. A final
+  global hull alone cannot repair a stored fiber.
+* ±0 satisfy the nonnegative test. Multiplying a constant model by
+  −0 retained a negative zero linear entry where the lifted path added
+  +0. Top times ±2 now remains top. Previously the zero point remainder
+  times the infinite R made NaNs. Top times either zero still produces
+  NaNs. A NaN scale fails the comparison and propagates NaNs anyway.
+  Infinite scale on top can give unbounded R but NaN coefficients from
+  zero times infinity. Invalid seeds remain poisoned. None of these
+  nonfinite products is a finite real-algebra equivalence proof.
+
+**Shared range.** `quadratic_polynomial.py:214–256` still uses
+±Σ|aᵢ|, signed sums of Aᵢᵢ/2 (zᵢ² in [0,1]) and one radius
+Σᵢ<ⱼ |(Aᵢⱼ+Aⱼᵢ)/2|. The static strict triangle counts each pair once,
+including asymmetric storage. Addition is c + (linear + quadratic)
+then Taylor adds R. The four corners and dependent square are unchanged.
+No omitted pad or term found. Identity reuse at 145–155,291–307 still
+adds both cubic directions with diagonal weight 1/2. Skipping component
+ranges only for Chebyshev4 is valid because canonical cubic and quartic
+reductions supply both shifts and residual radii there (324–407,
+453–475,520–552). Other modes retain the component quartic, or the
+dependent square at 556–581. Collection intersects radii about the same
+retained center. A dyadic grid of 81 source points exercised both product
+forms, asymmetric matrices, all policies, square identity reuse and
+rejections. Sampling supplements the algebra.
+
+An ordered singleton pair with c=1, a=(2⁻⁵³,0), A=0 already has global
+upper 1, short by 2⁻⁵³ at (1,0), on both revisions. This is inherited
+addition error. Staging and common subexpressions give no guarantee of
+bitwise equality under compiler fusion.

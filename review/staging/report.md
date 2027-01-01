@@ -32,3 +32,29 @@ A separate nested jit captures two arrays in its closed jaxpr.
   a point with later models. Both Taylor and paired fail forward (stack
   TypeError) and reverse (tree mismatch ValueError). The shared join promotes
   only Interval. This is incomplete new support, not a loss of old model support.
+
+## Pure inner calls and guards
+
+* At 03646dd and bad2e4b the same two live jit sites see fresh data and
+  alternating local paired stop_gradient rules (accept, reject, accept).
+  The validity leaf and both constants match. Repeated sqrt on a mixed
+  positive/negative box then on a positive shift agrees with single calls
+  for Taylor finite/top and paired valid, finite and ordered masks.
+  Both transforms skip dead erf and reject live abstract erf by name.
+  No evidence of a built-in guard bypass here.
+* Regression at bad2e4b against 03646dd, reproduced via public transforms
+  in `check_metadata`. Use `inner = jax.jit(lax.neg)`, return
+  `stop_gradient(inner(x))` and the same expression at x+2. A registered
+  neg attaches a certificate to its fresh result. The consuming rule
+  requires it. One call passes. Two lose the attribute at the new jit
+  boundary, triggering the Taylor assertion and changing paired validity
+  from true to false. Both pass on the parent. This is a custom-rule
+  compatibility failure, not a claim of an unsound default numeric result.
+  A user-supplied outer jit already requires pytree-visible data.
+* Separate regression at 31c9d27. One no-xs step from point zero returning
+  `(c+x, erf(c))` worked in natural at 402e6c9. After peeling the only
+  step, scan traces a fictitious zero-length tail with abstract c. All
+  three now reject erf. At length two it really is needed and all must
+  reject. This differs from a genuinely empty scan that must infer y shapes.
+  The full probes at 31c9d27 failed this case three times and the four
+  mixed model stacks, with both custom certificate probes passing.

@@ -5,7 +5,8 @@ import jax.numpy as jnp
 from jax import lax
 
 from immrax.inclusion import Interval, PairedQuadratic, QuadraticPolynomial, natif, pqif, tmif
-from immrax.inclusion.paired_quadratic import pair_range
+from immrax.inclusion.paired_quadratic import pair_range, pair_status
+from immrax.inclusion.taylor import register_taylor_rule, taylor_inclusion_registry
 from immrax.inclusion.taylor import TaylorModel, normalized_taylor_seed, taylor_range
 
 
@@ -78,6 +79,25 @@ def check_scan(transform, length, reverse=False, no_xs=False, lag=False):
             assert jnp.all((bounds.lower <= point) & (point <= bounds.upper))
 
 
+def check_last_step(transform):
+    # erf sees a point at step 1 and needs an abstract rule only at step 2.
+    def scan(x, length):
+        return lax.scan(lambda c, _: (c + x, lax.erf(c)),
+                        jnp.zeros_like(x), None, length=length)
+
+    lo = jnp.array([-1.])
+    arg = abstract(transform, lo, lo + 2)
+    try:
+        transform(lambda x: scan(x, 2))(arg)
+    except NotImplementedError as exc:
+        assert "erf" in str(exc)
+    else:
+        raise AssertionError("second step bypassed erf")
+    final, ys = transform(lambda x: scan(x, 1))(arg)
+    same(box(final), box(arg))
+    same(ys, jnp.zeros((1, 1)))
+
+
 def check_closed(transform):
     gain = jnp.array([2., 3.])
     offset = jnp.array([4., 5.])
@@ -93,18 +113,120 @@ def check_closed(transform):
     same(box(transform(inner)(abstract(transform, lo, hi))), Interval(inner(lo), inner(hi)))
 
 
+def check_guard(transform):
+    root = jax.jit(lax.sqrt)
+    x = jnp.array([1., -1.])
+    arg = abstract(transform, x, x + .5)
+    results = transform(lambda v: (root(v), root(v + 2.)))(arg)
+    for i, result in enumerate(results):
+        expected = jnp.array([True, bool(i)])
+        direct = transform(lambda v: root(v + 2. * i))(arg)
+        if transform is pqif:
+            for key in ("valid", "finite", "ordered"):
+                same(pair_status(result)[key], pair_status(direct)[key])
+            same(result.valid, expected)
+        else:
+            def finite(y):
+                r = box(y)
+                return jnp.isfinite(r.lower) & jnp.isfinite(r.upper)
+            same(finite(result), finite(direct))
+            same(finite(result), expected)
+
+
+def check_unsupported(transform):
+    inner = jax.jit(lax.erf)
+    x = jnp.array([1.])
+    arg = abstract(transform, x, x + .5)
+
+    def dead(v):
+        inner(v)
+        inner(v + 1.)
+        return v
+
+    same(transform(dead)(arg), arg)
+    try:
+        transform(lambda v: (inner(v), inner(v + 1.)))(arg)
+    except NotImplementedError as exc:
+        assert "erf" in str(exc)
+    else:
+        raise AssertionError("live erf bypassed")
+
+
+def check_registry():
+    inner = jax.jit(lax.stop_gradient)
+    run = lambda x: (inner(x), inner(x + 2.))
+    lo = jnp.array([1.])
+    a, b = jax.make_jaxpr(run)(lo).jaxpr.eqns[::2]
+    assert a.params["jaxpr"] is b.params["jaxpr"]
+
+    def build(accept):
+        def rule(x):
+            return PairedQuadratic(x.lower, x.upper, x.valid & accept)
+        return pqif(run, primitive_rules={lax.stop_gradient_p: rule})
+
+    yes, no = build(True), build(False)
+    for fn, accept, x in ((yes, True, lo), (no, False, lo), (yes, True, lo + 4)):
+        for i, y in enumerate(fn(abstract(pqif, x, x + 1))):
+            same(y.valid, jnp.array([accept]))
+            same(y.lower.constant, x + .5 + 2 * i)
+
+
+def check_metadata(transform):
+    # A pure rule records a certificate on a fresh object. The second rule
+    # requires it. Neither mutates an operand or depends on invocation count.
+    inner = jax.jit(lax.neg)
+    x = jnp.array([1.])
+    arg = abstract(transform, x, x + .5)
+
+    def mark(v):
+        y = -v
+        y.certified = True
+        return y
+
+    def use(v):
+        if transform is pqif:
+            return PairedQuadratic(v.lower, v.upper, v.valid & getattr(v, "certified", False))
+        assert getattr(v, "certified", False), "missing Taylor certificate"
+        return v
+
+    rules = {lax.neg_p: mark, lax.stop_gradient_p: use}
+    one = lambda v: lax.stop_gradient(inner(v))
+    two = lambda v: (one(v), one(v + 2.))
+    if transform is pqif:
+        apply = lambda f: pqif(f, primitive_rules=rules)(arg)
+        assert apply(one).valid.all()
+        first, second = apply(two)
+        assert first.valid.all() and second.valid.all(), "certificate lost, valid=False"
+    else:
+        before = taylor_inclusion_registry.copy()
+        try:
+            for op, rule in rules.items():
+                register_taylor_rule(op, rule)
+            tmif(one)(arg)
+            tmif(two)(arg)
+        finally:
+            taylor_inclusion_registry.clear()
+            taylor_inclusion_registry.update(before)
+
+
 def main():
     failures = []
+    check_registry()
+    print("paired local rules ok")
     for transform in (natif, tmif, pqif):
-        for label, check in [
+        scans = [
             ("closed", check_closed),
             ("zero", lambda t: check_scan(t, 0, reverse=True)),
             ("one", lambda t: check_scan(t, 1)),
+            ("last-step", check_last_step),
             ("reverse", lambda t: check_scan(t, 4, reverse=True)),
             ("no-xs", lambda t: check_scan(t, 4, no_xs=True)),
             ("lag", lambda t: check_scan(t, 4, lag=True)),
             ("reverse-lag", lambda t: check_scan(t, 4, reverse=True, lag=True)),
-        ]:
+        ]
+        calls = [("guard", check_guard), ("unsupported", check_unsupported),
+                 ("metadata", check_metadata)] if transform is not natif else []
+        for label, check in scans + calls:
             try:
                 check(transform)
             except Exception as exc:

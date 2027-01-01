@@ -1,5 +1,7 @@
 """Focused CPU probes. Run python -m review.staging.regression from the root."""
 
+import sys
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -77,6 +79,32 @@ def check_scan(transform, length, reverse=False, no_xs=False, lag=False):
             bounds = box(out)
             assert jnp.shape(bounds.lower) == jnp.shape(point)
             assert jnp.all((bounds.lower <= point) & (point <= bounds.upper))
+
+
+def check_weak(transform):
+    # JAX promotes the weak initial scalar to the strong float32 carry dtype.
+    def run(x):
+        return lax.scan(lambda c, z: (c + z, c), 0., x)
+
+    lo = jnp.array([1., 2.], dtype=jnp.float32)
+    hi = lo + .5
+    out = transform(run)(abstract(transform, lo, hi))
+    for value, lower, upper in zip(out, run(lo), run(hi), strict=True):
+        bounds = box(value)
+        same(bounds, Interval(lower, upper))
+        for endpoint in (bounds.lower, bounds.upper):
+            assert endpoint.dtype == lo.dtype and not endpoint.weak_type
+
+
+def check_predicate(transform):
+    # The true domain identifies which part of x can be multiplied by one.
+    def run(x):
+        def step(mask, _):
+            return x > 0., x * mask
+        return lax.scan(step, x > 0., None, length=2)[1]
+
+    arg = Interval(jnp.array([-1.]), jnp.array([2.]))
+    same(transform(run)(arg), Interval(jnp.zeros((2, 1)), jnp.full((2, 1), 2.)))
 
 
 def check_last_step(transform):
@@ -209,6 +237,22 @@ def check_metadata(transform):
             taylor_inclusion_registry.update(before)
 
 
+def install_review_helpers():
+    """Wire only this fresh CLI process, before test registrations or traces."""
+    from functools import partial
+    from immrax.inclusion import nif, paired_quadratic_transform as pair, taylor
+    from review.staging.correction import scan, trusted_calls
+
+    paired_defaults = pair.pair_primitive_rules.copy()
+    taylor_defaults = taylor.taylor_inclusion_registry.copy()
+    pair.repeated_calls = lambda eqs, evaluate: trusted_calls(
+        eqs, evaluate, evaluate.keywords["registry"], paired_defaults)
+    taylor.repeated_calls = lambda eqs, evaluate: trusted_calls(
+        eqs, evaluate, taylor.taylor_inclusion_registry, taylor_defaults)
+    pair.scan = taylor.scan = scan
+    nif.inclusion_registry[lax.scan_p] = partial(scan, nif.natif_jaxpr)
+
+
 def main():
     failures = []
     check_registry()
@@ -219,13 +263,14 @@ def main():
             ("zero", lambda t: check_scan(t, 0, reverse=True)),
             ("one", lambda t: check_scan(t, 1)),
             ("last-step", check_last_step),
+            ("weak", check_weak),
             ("reverse", lambda t: check_scan(t, 4, reverse=True)),
             ("no-xs", lambda t: check_scan(t, 4, no_xs=True)),
             ("lag", lambda t: check_scan(t, 4, lag=True)),
             ("reverse-lag", lambda t: check_scan(t, 4, reverse=True, lag=True)),
         ]
         calls = [("guard", check_guard), ("unsupported", check_unsupported),
-                 ("metadata", check_metadata)] if transform is not natif else []
+                 ("metadata", check_metadata)] if transform is not natif else [("predicate", check_predicate)]
         for label, check in scans + calls:
             try:
                 check(transform)
@@ -240,4 +285,6 @@ def main():
 
 if __name__ == "__main__":
     jax.config.update("jax_enable_x64", True)
+    if "--fixed" in sys.argv:
+        install_review_helpers()
     main()

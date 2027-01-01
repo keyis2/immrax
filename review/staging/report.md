@@ -58,3 +58,35 @@ A separate nested jit captures two arrays in its closed jaxpr.
   reject. This differs from a genuinely empty scan that must infer y shapes.
   The full probes at 31c9d27 failed this case three times and the four
   mixed model stacks, with both custom certificate probes passing.
+
+## Isolated correction
+
+Run `python -m review.staging.regression --fixed` in a fresh process. Only
+that process wires in `correction.py`. At bad2e4b all 35 checks pass,
+including natural mask multiplication ([-1,2] restricted to [0,2]) and
+a weak 0. entering a float32 accumulation under FP64. JAX resolves that
+point carry before interpretation. The emitted old carry and the final
+sum both retain strong float32 endpoints. Tree equality alone cannot
+establish dtype compatibility. Leave signature checks to lax.scan.
+
+* `scan` peels exactly one actual step on a tree change or recognized
+  carry metadata. The remaining slice excludes precisely the processed
+  indices. No residual trace after exhaustion. At genuine zero preserve
+  the input and infer only the empty outputs. Reverse only the peeled
+  rows and prepend the already index-aligned reverse tail.
+* `_join` embeds finite points as zero-slope, zero-curvature, zero-remainder
+  models or equal polynomial endpoints over the same source dimension.
+  This preserves every point at every source, with no new uncertainty.
+  No conversion across model families. Incompatible mixtures fail closed.
+  The ordinary stable case uses one scan with no joining.
+* `trusted_calls` needs a snapshot of trusted built-ins before user
+  registration. Compare keys and rule identities, also for the registry
+  captured by the paired evaluator. With any change, return an empty
+  staging map so the original recursive path sees the actual objects
+  and current rules. This conservative fallback may cost trace time for
+  unrelated overrides. With defaults, a traced two-negation control still
+  has two staged interpreter sites (5 Taylor or 6 paired body equations).
+* Scope is the reported pure recurrences and eager public transforms.
+  No guarantee for arbitrary Python attributes inside staged scans, on
+  stacked values, or through outer JAX transformations. Put required
+  dynamic state in pytree leaves. No numerical tolerance changes.

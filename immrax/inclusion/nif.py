@@ -1086,63 +1086,36 @@ def _inclusion_dot_general_p(A: Interval, B: Interval, **kwargs) -> Interval:
 inclusion_registry[lax.dot_general_p] = _inclusion_dot_general_p
 
 
+def _trig(x, function, derivative):
+    """Use endpoint values and the sign changes of the derivative.
+
+    Below one full period, opposite signs bracket a single extremum
+    (+ to - is a maximum). Equal signs bracket none up to a half
+    period and both beyond it. Full periods and nonfinite widths use
+    [-1, 1]. Direct cos avoids rounding a phase shift before evaluation.
+    """
+    l, u = x.lower, x.upper
+    a, b = function(l), function(u)
+    left, right = derivative(l) >= 0, derivative(u) >= 0
+    width = u - l
+    both = ~(width < 2 * jnp.pi) | ((width > jnp.pi) & (left == right))
+    return Interval(
+        jnp.where(both | (~left & right), -1., jnp.minimum(a, b)),
+        jnp.where(both | (left & ~right), 1., jnp.maximum(a, b)),
+    )
+
+
 def _inclusion_sin_p(x: Interval, accuracy=None) -> Interval:
     if not isinstance(x, Interval):
         return lax.sin(x, accuracy=accuracy)
-
-    def _sin_if(l: jnp.float32, u: jnp.float32):
-        def case_lpi(l, u):
-            cl = jnp.cos(l)
-            cu = jnp.cos(u)
-            branch = jnp.array(cl >= 0, "int32") + 2 * jnp.array(cu >= 0, "int32")
-            case3 = lambda: (jnp.sin(l), jnp.sin(u))  # cl >= 0, cu >= 0
-            case0 = lambda: (jnp.sin(u), jnp.sin(l))  # cl <= 0, cu <= 0
-            case1 = lambda: (
-                jnp.minimum(jnp.sin(l), jnp.sin(u)),
-                1.0,
-            )  # cl >= 0, cu <= 0
-            case2 = lambda: (
-                -1.0,
-                jnp.maximum(jnp.sin(l), jnp.sin(u)),
-            )  # cl <= 0, cu >= 0
-            return lax.switch(branch, [case0, case1, case2, case3])
-
-        def case_pi2pi(l, u):
-            cl = jnp.cos(l)
-            cu = jnp.cos(u)
-            branch = jnp.array(cl >= 0, "int32") + 2 * jnp.array(cu >= 0, "int32")
-            case3 = lambda: (-1.0, 1.0)  # cl >= 0, cu >= 0
-            case0 = lambda: (-1.0, 1.0)  # cl <= 0, cu <= 0
-            case1 = lambda: (
-                jnp.minimum(jnp.sin(l), jnp.sin(u)),
-                1.0,
-            )  # cl >= 0, cu <= 0
-            case2 = lambda: (
-                -1.0,
-                jnp.maximum(jnp.sin(l), jnp.sin(u)),
-            )  # cl <= 0, cu >= 0
-            return lax.switch(branch, [case0, case1, case2, case3])
-
-        def case_else(l, u):
-            return -1.0, 1.0
-
-        diff = u - l
-        c = jnp.array(diff <= jnp.pi, "int32") + jnp.array(diff <= 2 * jnp.pi, "int32")
-        ol, ou = lax.switch(c, [case_else, case_pi2pi, case_lpi], l, u)
-        return ol, ou
-
-    _sin_if_vmap = jax.vmap(_sin_if, (0, 0))
-    _x, x_ = _sin_if_vmap(x.lower.reshape(-1), x.upper.reshape(-1))
-    return Interval(_x.reshape(x.shape), x_.reshape(x.shape))
+    return _trig(x, jnp.sin, jnp.cos)
 
 
 inclusion_registry[lax.sin_p] = _inclusion_sin_p
 
 
 def _inclusion_cos_p(x: Interval, accuracy=None) -> Interval:
-    return _inclusion_sin_p(
-        Interval(x.lower + jnp.pi / 2, x.upper + jnp.pi / 2), accuracy=accuracy
-    )
+    return _trig(x, jnp.cos, lambda t: -jnp.sin(t))
 
 
 inclusion_registry[lax.cos_p] = _inclusion_cos_p

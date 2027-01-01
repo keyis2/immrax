@@ -78,6 +78,19 @@ narrowed indices to int32. With two score rows
 [[0,1],[1,0]], replacement scatter wrote [1,0] instead of [1,1] because
 the rows did not share a winner. The regression tests include these cases.
 
+The registered asin rule called a nonexistent lax.arcsin on JAX 0.8.3
+even for [0,0]. The replacement uses lax.asin on both endpoints.
+
+### Optional public registrations
+
+These two rules only register on importing the polynomial module or
+constructing a spline. They are outside the robot import set. Both public
+files are unchanged. Polynomial extremization assumes constant coefficients
+and uses numerical roots. With coefficients ([1,2],0) and x=[1,1] it uses
+the lower coefficients and returns [1,1], missing 2. Spline partitioning
+tests lower ≥ upper for emptiness. Even the linear spline on [0,1] evaluated
+at [.5,.5] returns [∞,−∞]. Neither is safe for arbitrary inputs.
+
 ## Tightness study
 
 [Width ratios](../benchmarks/widths.csv) divide the component width by the

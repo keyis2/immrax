@@ -67,3 +67,10 @@ def test_untracked_indices_include_interior_destinations(function):
     actual = natif(function)(Interval(jnp.array(0), jnp.array(2)))
     for i in range(3):
         assert jnp.all((actual.lower <= function(i)) & (function(i) <= actual.upper))
+
+
+def test_arcsine_endpoints_and_point():
+    box = Interval(jnp.array([-1., 0., .2]), jnp.array([.1, 0., 1.]))
+    out = natif(jnp.arcsin)(box)
+    samples = jnp.arcsin(jnp.linspace(box.lower, box.upper, 51))
+    assert jnp.all((out.lower <= samples) & (samples <= out.upper))

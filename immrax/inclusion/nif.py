@@ -1159,9 +1159,8 @@ _add_passthrough_to_registry(lax.atan_p)
 
 
 def _inclusion_asin_p(x: Interval, accuracy=None) -> Interval:
-    return Interval(
-        lax.arcsin(x.lower, accuracy=accuracy), lax.arcsin(x.upper, accuracy=accuracy)
-    )
+    """Arcsine increases on [-1, 1], so its extrema are the two endpoints."""
+    return Interval(lax.asin(x.lower), lax.asin(x.upper))
 
 
 inclusion_registry[lax.asin_p] = _inclusion_asin_p

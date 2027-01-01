@@ -116,3 +116,25 @@ They are incremental observations, not additive estimates. The Taylor chain
 initially traced more slowly. Reusing nested traces adds call equations.
 Even the original paired solve compiled in 15.42 s in one pass and 27.05 s
 in another. Use several runs before setting time budgets.
+
+## Test timing
+
+Two independent pytest processes run the complete suite once, including
+the last arcsine case. No distributed test plugin is required. Allow for JAX
+cache teardown when measuring wall time.
+
+```sh
+time (
+  python -m pytest -q --disable-warnings tests/test_paired_quadratic.py &
+  pair=$!
+  python -m pytest -q --disable-warnings --ignore=tests/test_paired_quadratic.py
+  rest=$?
+  wait "$pair" && test "$rest" -eq 0
+)
+```
+
+The first cleanup run took 369.34 s with concurrent benchmarks and exposed
+nine failures, including FP64 scatter and mixed-precision fixtures. The
+standalone rerun with `python -m pytest -q --tb=short --durations=10 --disable-warnings`
+reported 287 passed, one skipped in 291.40 s before the final arcsine test.
+The archived E1 Taylor abs data were unavailable in both runs.

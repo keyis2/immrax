@@ -1,6 +1,10 @@
 """Control flow shared by the inclusion interpreters."""
 
+from collections import Counter
+from functools import partial
+
 import jax
+from jax.extend.core import Literal, primitives
 import jax.numpy as jnp
 
 from .interval import Interval, interval
@@ -78,3 +82,27 @@ def scan(evaluate, *args, jaxpr, length, reverse, num_consts, num_carry, **_):
 
     return [*final, *(join(v, None if ys is None else ys[k])
                      for k, v in enumerate(zip(*prefix)))]
+
+
+def live_equations(jaxpr):
+    """Backward slice including effects, in original execution order."""
+    live = {v for v in jaxpr.outvars if not isinstance(v, Literal)}
+    kept = []
+    for eqn in reversed(jaxpr.eqns):
+        if eqn.effects or any(v in live for v in eqn.outvars):
+            kept.append(eqn)
+            live.update(v for v in eqn.invars if not isinstance(v, Literal))
+    kept.reverse()
+    return kept
+
+
+def repeated_calls(equations, evaluate):
+    """Stage repeated pure bodies locally, never cache values or registries.
+
+    JAX specializes each body by input pytree, shape and dtype. Restrict
+    reuse to this interpretation so registry overrides remain local.
+    """
+    counts = Counter(e.params["jaxpr"] for e in equations
+                     if e.primitive is primitives.jit_p and not e.effects)
+    return {body: jax.jit(partial(evaluate, body.jaxpr, body.consts))
+            for body, count in counts.items() if count > 1}

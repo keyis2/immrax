@@ -27,7 +27,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.extend.core import Literal, primitives
 
-from ._jaxpr import scan
+from ._jaxpr import live_equations, repeated_calls, scan
 from .interval import Interval
 from .paired_quadratic import (
     PairedQuadratic,
@@ -390,28 +390,22 @@ def pair_jaxpr(jaxpr, consts, *args, registry=None, source_size=None) -> list[An
             return pair_from_interval(value, source_size)
         return value
 
-    live = {v for v in jaxpr.outvars if not isinstance(v, Literal)}
-    live_equations = set()
-    for index in range(len(jaxpr.eqns) - 1, -1, -1):
-        equation = jaxpr.eqns[index]
-        if equation.effects or any(v in live for v in equation.outvars):
-            live_equations.add(index)
-            live.update(v for v in equation.invars if not isinstance(v, Literal))
-
+    equations = live_equations(jaxpr)
+    evaluate = partial(pair_jaxpr, registry=registry, source_size=source_size)
+    calls = repeated_calls(equations, evaluate)
     env = dict(zip(jaxpr.constvars, consts))
     env.update(zip(jaxpr.invars, args))
     read = lambda v: v.val if isinstance(v, Literal) else env[v]
-    for index, equation in enumerate(jaxpr.eqns):
-        if index not in live_equations:
-            continue
+    for equation in equations:
         inputs = [read(v) for v in equation.invars]
         if any(_is_abstract(value) for value in inputs):
             if equation.primitive is primitives.jit_p:
                 closed = equation.params["jaxpr"]
-                answer = pair_jaxpr(closed.jaxpr, closed.consts, *inputs,
-                                                     registry=registry, source_size=source_size)
+                if closed in calls:
+                    answer = calls[closed](*inputs)
+                else:
+                    answer = evaluate(closed.jaxpr, closed.consts, *inputs)
             elif equation.primitive is lax.scan_p and lax.scan_p not in registry:
-                evaluate = partial(pair_jaxpr, registry=registry, source_size=source_size)
                 answer = scan(evaluate, *inputs, **equation.params)
             elif (rule := registry.get(equation.primitive)) is None:
                 raise UnsupportedPairPrimitive(equation.primitive)

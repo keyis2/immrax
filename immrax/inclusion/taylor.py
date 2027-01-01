@@ -50,7 +50,7 @@ from jax._src import ad_util
 from jax._src.core import Literal
 from jax.tree_util import register_pytree_node_class
 
-from ._jaxpr import scan
+from ._jaxpr import live_equations, repeated_calls, scan
 from .interval import Interval
 from .quadratic_polynomial import _component_ranges, _imul, _isquare, quadratic_range
 
@@ -1391,44 +1391,15 @@ def interpret_inclusion_jaxpr(
     this experiment.
     """
 
-    env = {}
-
-    # ``filter_make_jaxpr`` can retain equations whose values are not used by
-    # the requested outputs.  In particular, MuJoDiCo's context construction
-    # contains a source-dependent Cholesky factor that is irrelevant to the
-    # predictor residual.  Do the same output liveness pruning used by the
-    # operation audit so unsupported primitives in dead subgraphs are not
-    # interpreted as requirements of the transformed function.
-    live_variables = {
-        variable for variable in jaxpr.outvars if not isinstance(variable, Literal)
-    }
-    live_equations = set()
-    for index in range(len(jaxpr.eqns) - 1, -1, -1):
-        equation = jaxpr.eqns[index]
-        output_is_live = any(
-            variable in live_variables for variable in equation.outvars
-        )
-        if output_is_live or equation.effects:
-            live_equations.add(index)
-            live_variables.update(
-                variable
-                for variable in equation.invars
-                if not isinstance(variable, Literal)
-            )
+    equations = live_equations(jaxpr)
+    calls = repeated_calls(equations, taylor_jaxpr) if registry is taylor_inclusion_registry else {}
+    env = dict(zip(jaxpr.constvars, consts))
+    env.update(zip(jaxpr.invars, args))
 
     def read(variable):
         return variable.val if isinstance(variable, Literal) else env[variable]
 
-    def write(variable, value):
-        env[variable] = value
-
-    for variable, value in zip(jaxpr.constvars, consts):
-        write(variable, value)
-    for variable, value in zip(jaxpr.invars, args):
-        write(variable, value)
-    for index, equation in enumerate(jaxpr.eqns):
-        if index not in live_equations:
-            continue
+    for equation in equations:
         subfuns, bind_params = equation.primitive.get_bind_params(equation.params)
         inputs = [read(variable) for variable in equation.invars]
         if any(is_abstract(value) for value in inputs):
@@ -1441,14 +1412,14 @@ def interpret_inclusion_jaxpr(
                 ) from error
             if on_rule is not None:
                 on_rule(equation.primitive)
-            answer = rule(*subfuns, *inputs, **bind_params)
+            if rule is _jit_rule and bind_params["jaxpr"] in calls:
+                answer = calls[bind_params["jaxpr"]](*inputs)
+            else:
+                answer = rule(*subfuns, *inputs, **bind_params)
         else:
             answer = equation.primitive.bind(*subfuns, *inputs, **bind_params)
-        if equation.primitive.multiple_results:
-            for variable, value in zip(equation.outvars, answer):
-                write(variable, value)
-        else:
-            write(equation.outvars[0], answer)
+        outputs = answer if equation.primitive.multiple_results else (answer,)
+        env.update(zip(equation.outvars, outputs))
     return [read(variable) for variable in jaxpr.outvars]
 
 

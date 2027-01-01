@@ -77,3 +77,25 @@ index [0,2] missed 1. FP64 argmin scatter lost possible writes when JAX
 narrowed indices to int32. With two score rows
 [[0,1],[1,0]], replacement scatter wrote [1,0] instead of [1,1] because
 the rows did not share a winner. The regression tests include these cases.
+
+## Tightness study
+
+[Width ratios](../benchmarks/widths.csv) divide the component width by the
+exact real range width and take the worst component. Run
+`python -m benchmarks.enclosures`. For the starting revision copy the same
+script alongside the original benchmark as described in the [map](mujodico-map.md).
+Each case also checks 201 points with absolute tolerance 1e−13.
+
+For t on each box, sin(π/2 + t) and cos(t) decrease with |t|, and
+abs(t), t² and t × t increase with |t|. Clip crosses both stops separated
+by .004. The reciprocal 1/(2+t) decreases. The inverse of [[1,t],[t,1]]
+has diagonals 1/(1−t²) increasing with |t| and off-diagonals −t/(1−t²)
+decreasing in t. The nearest and farthest points from zero and both
+endpoints therefore suffice for all reference widths.
+
+Before cleanup the >10% cases included natural repeated product (up to 2×),
+Taylor and paired sin, cos and repeated product, and Taylor square and inverse.
+The remaining >10% cases are abs (Taylor 1.167×, paired 2×) and clip
+(Taylor 3.248×, paired 5×). These relaxations retain source dependence.
+Replacing a polynomial by a constant global hull could lose cancellation
+in later operations. Division stayed within 1% throughout this grid.

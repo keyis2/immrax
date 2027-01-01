@@ -49,16 +49,8 @@ dependencies = [
 "Source Code" = "https://github.com/gtfactslab/immrax"
 
 [project.optional-dependencies]
-linrax_legacy = [
-    "jax ~= 0.6.1",
-    "linrax ~= 0.1.0",
-]
 cuda = [
     "jax[cuda12] ~= 0.8.1",
-]
-cuda_legacy = [
-    "jax[cuda12] ~= 0.6.1",
-    "linrax[cuda]",
 ]
 
 examples = [

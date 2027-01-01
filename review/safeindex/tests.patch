@@ -1,0 +1,105 @@
+diff --git a/tests/test_safeindex.py b/tests/test_safeindex.py
+new file mode 100644
+index 0000000..0567603
+--- /dev/null
++++ b/tests/test_safeindex.py
+@@ -0,0 +1,99 @@
++"""Interpreted index rules, including the metadata-free Interval boundary."""
++
++import jax
++import jax.numpy as jnp
++from jax import lax
++import numpy as np
++import pytest
++
++from immrax import interval, natif
++
++
++def bounds(box, lo, hi):
++    np.testing.assert_array_equal(box.lower, lo)
++    np.testing.assert_array_equal(box.upper, hi)
++
++
++def test_fixed_addresses():
++    x = interval(jnp.arange(4.), jnp.arange(4.) + 1)
++    i = jnp.array([-1, 0])
++    bounds(natif(lambda a: a[i])(x), [3, 0], [4, 1])
++    bounds(natif(lambda a: lax.dynamic_slice(a, (7,), (2,)))(x), [2, 3], [3, 4])
++    bounds(natif(lambda a: a.at[i].set(7.))(x), [7, 1, 2, 7], [7, 2, 3, 7])
++    bounds(natif(lambda a: a.at[-1].add(2.))(x), [0, 1, 2, 5], [1, 2, 3, 6])
++
++
++def test_cast_wrap_and_offset_overflow():
++    bounds(natif(lambda i: i.astype(bool))(interval(-1, 1)), False, True)
++    bounds(natif(lambda i: i.astype(jnp.uint8))(interval(0, 256)), 0, 255)
++    bounds(natif(lambda i: i.astype(jnp.int8))(interval(128)), -128, -128)
++    scores = interval([0, 0], [1, 1])
++    cast = natif(lambda s, k: (jnp.argmin(s) + k).astype(jnp.int8))
++    bounds(cast(scores, interval(127, 129)), -128, 127)
++    add = natif(lambda s, k: jnp.argmax(s).astype(jnp.int8) + k)
++    bounds(add(interval([0, 1]), interval(jnp.int8(126), jnp.int8(127))), -128, 127)
++
++
++def test_mask_and_nonpoint_choices():
++    table = jnp.array([1, 99, 3])
++    scores = interval([0, 4, 0], [1, 4, 1])
++    pick = lambda s: jnp.argmin(s).astype(jnp.int8)
++    bounds(natif(lambda s: table[pick(s)[None]])(scores), [1], [3])
++    write = natif(lambda s: jnp.zeros(3).at[pick(s)].set(1.))
++    bounds(write(scores), [0, 0, 0], [1, 0, 1])
++
++    def read(s, k):
++        i = jnp.argmin(s) + k
++        return table[i], table[i[None]], jnp.zeros(3).at[i].set(1.)
++
++    scalar, vector, placed = natif(read)(interval([0, 1]), interval(0, 2))
++    bounds(scalar, 1, 99)
++    bounds(vector, [1], [99])
++    bounds(placed, [0, 0, 0], [1, 1, 1])
++
++
++def test_independent_rows_and_erased_provenance():
++    scores = interval([[0, 1], [1, 0]])
++    rows = natif(lambda s: jnp.argmin(s, axis=1))(scores)
++    bounds(rows, [0, 1], [0, 1])
++    table = jnp.arange(4).reshape(2, 2)
++    bounds(natif(lambda s: table[jnp.argmin(s, axis=1)])(scores), table, table)
++
++    def cross(s):
++        i = jnp.argmin(s, axis=1)
++        return i[:, None] + i[None, :]
++
++    bounds(natif(cross)(scores), [[0, 1], [1, 2]], [[0, 1], [1, 2]])
++    idx = natif(jnp.argmin)(interval([0, 0, 0], [1, 1, 1]))
++    bounds(natif(lambda i: jnp.zeros(3).at[i].set(-2.))(idx), [-2] * 3, [0] * 3)
++
++
++def test_clipping_fill_and_vmap():
++    data = jnp.array([4, 7, 2])
++    clip = natif(lambda i: data.at[i].get(mode="clip"))
++    out = jax.jit(jax.vmap(clip))(interval([-1, 0, 9], [-1, 2, 9]))
++    bounds(out, [2, 2, 2], [2, 7, 2])
++    fill = natif(lambda i: data.at[i[None]].get(mode="fill", fill_value=-8))
++    bounds(fill(interval(1, 5)), [-8], [7])
++    matrix = jnp.array([[0, 9], [3, 1]])
++    read = natif(lambda i, k: lax.dynamic_slice(matrix, (i, k), (1, 1)))
++    bounds(read(interval(0, 1), interval(0, 1)), [[0]], [[9]])
++
++
++def test_repeated_writes_cover_either_winner():
++    f = natif(lambda i: jnp.array([8, 9]).at[i].set(jnp.array([-1, 2]), mode="clip"))
++    bounds(f(interval([1, 7])), [8, -1], [8, 2])
++    bounds(f(interval([0, 0], [1, 1])), [-1, -1], [8, 9])
++    out = jax.jit(jax.vmap(f))(interval([[0, 0], [0, 1]]))
++    bounds(out, [[-1, 9], [-1, 2]], [[2, 9], [-1, 2]])
++
++
++@pytest.mark.parametrize("f", [
++    lambda i: jnp.ones(3).at[i[None]].get(mode="fill"),
++    lambda i: jnp.ones(3).at[i].add(1.),
++    lambda i: jnp.ones(3).at[i].multiply(2.),
++    lambda i: jnp.ones(3).at[i].apply(lambda x: x + 1.),
++])
++def test_refusals(f):
++    with pytest.raises(NotImplementedError):
++        natif(f)(interval(0, 3))

@@ -52,6 +52,7 @@ from jax.tree_util import register_pytree_node_class
 
 from ._jaxpr import scan
 from .interval import Interval
+from .quadratic_polynomial import _component_ranges, _imul, _isquare, quadratic_range
 
 
 def _iadd(x: Interval, y: Interval) -> Interval:
@@ -66,31 +67,11 @@ def _isub(x: Interval, y: Interval) -> Interval:
     return _iadd(x, _ineg(y))
 
 
-def _imul(x: Interval, y: Interval) -> Interval:
-    products = jnp.stack(
-        (
-            x.lower * y.lower,
-            x.lower * y.upper,
-            x.upper * y.lower,
-            x.upper * y.upper,
-        )
-    )
-    return Interval(jnp.min(products, axis=0), jnp.max(products, axis=0))
-
-
 def _iscale(x: Interval, scale) -> Interval:
     scale = jnp.asarray(scale)
     return Interval(
         jnp.where(scale >= 0, scale * x.lower, scale * x.upper),
         jnp.where(scale >= 0, scale * x.upper, scale * x.lower),
-    )
-
-
-def _isquare(x: Interval) -> Interval:
-    contains_zero = (x.lower <= 0) & (x.upper >= 0)
-    return Interval(
-        jnp.where(contains_zero, 0, jnp.minimum(x.lower**2, x.upper**2)),
-        jnp.maximum(x.lower**2, x.upper**2),
     )
 
 
@@ -368,33 +349,8 @@ def _top_like(like: TaylorModel) -> TaylorModel:
     return _interval_only(-infinity, infinity, like)
 
 
-def _component_ranges(x: TaylorModel) -> tuple[Interval, Interval]:
-    """Return termwise ranges over the implicit normalized unit source box."""
-
-    linear_radius = jnp.sum(jnp.abs(x.linear), axis=-1)
-    linear = Interval(-linear_radius, linear_radius)
-
-    diagonal = 0.5 * jnp.diagonal(x.quadratic, axis1=-2, axis2=-1)
-    diagonal_lower = jnp.sum(jnp.minimum(diagonal, 0), axis=-1)
-    diagonal_upper = jnp.sum(jnp.maximum(diagonal, 0), axis=-1)
-
-    symmetric = 0.5 * (x.quadratic + jnp.swapaxes(x.quadratic, -1, -2))
-    upper_mask = jnp.triu(
-        jnp.ones((x.source_size, x.source_size), dtype=bool), k=1
-    )
-    off_diagonal_radius = jnp.sum(
-        jnp.where(upper_mask, jnp.abs(symmetric), 0), axis=(-2, -1)
-    )
-    quadratic = Interval(
-        diagonal_lower - off_diagonal_radius,
-        diagonal_upper + off_diagonal_radius,
-    )
-    return linear, quadratic
-
-
 def polynomial_range(x: TaylorModel) -> Interval:
-    linear, quadratic = _component_ranges(x)
-    return _iadd(Interval(x.constant, x.constant), _iadd(linear, quadratic))
+    return quadratic_range(x)
 
 
 def taylor_range(x: TaylorModel) -> Interval:

@@ -143,6 +143,8 @@ def _point(value):
 
 
 def _broadcast(x: QuadraticPolynomial, shape) -> QuadraticPolynomial:
+    if x.shape == shape:
+        return x
     m = x.source_size
     return QuadraticPolynomial(
         jnp.broadcast_to(x.constant, shape),
@@ -216,12 +218,19 @@ def _component_ranges(x: QuadraticPolynomial) -> tuple[Interval, Interval]:
     separately, and |sym(Q)_ij| for each off-diagonal pair i < j.
     """
 
-    linear_radius = jnp.sum(jnp.abs(x.linear), axis=-1)
-    diagonal = 0.5 * jnp.diagonal(x.quadratic, axis1=-2, axis2=-1)
+    return _ranges(x.linear, x.quadratic)
+
+
+@jax.jit
+def _ranges(linear, quadratic):
+    """Stage one reusable kernel per coefficient shape for both interpreters."""
+    n = linear.shape[-1]
+    linear_radius = jnp.sum(jnp.abs(linear), axis=-1)
+    diagonal = 0.5 * jnp.diagonal(quadratic, axis1=-2, axis2=-1)
     diagonal_lower = jnp.sum(jnp.minimum(diagonal, 0), axis=-1)
     diagonal_upper = jnp.sum(jnp.maximum(diagonal, 0), axis=-1)
-    symmetric = 0.5 * (x.quadratic + jnp.swapaxes(x.quadratic, -1, -2))
-    upper_mask = jnp.triu(jnp.ones((x.source_size, x.source_size), dtype=bool), k=1)
+    symmetric = 0.5 * (quadratic + jnp.swapaxes(quadratic, -1, -2))
+    upper_mask = np.triu(np.ones((n, n), dtype=bool), k=1)
     off_diagonal_radius = jnp.sum(jnp.where(upper_mask, jnp.abs(symmetric), 0), axis=(-2, -1))
     return (Interval(-linear_radius, linear_radius),
             Interval(diagonal_lower - off_diagonal_radius, diagonal_upper + off_diagonal_radius))
@@ -284,12 +293,13 @@ def _cubic_product_coefficients(x: QuadraticPolynomial, y: QuadraticPolynomial):
     # Source indices depend only on static shape; numerical work stays in JAX.
     i, j, k = cubic_monomial_indices(x.source_size)
     sx = 0.5 * (x.quadratic + jnp.swapaxes(x.quadratic, -1, -2))
-    sy = 0.5 * (y.quadratic + jnp.swapaxes(y.quadratic, -1, -2))
+    sy = sx if x is y else 0.5 * (y.quadratic + jnp.swapaxes(y.quadratic, -1, -2))
 
     def term(a, b, c):
-        weight = np.where(b == c, 0.5, 1.0).astype(sx.dtype)  # static, exact; keeps the operand dtype
-        return weight * (
-            x.linear[..., a] * sy[..., b, c] + y.linear[..., a] * sx[..., b, c])
+        weight = np.where(b == c, 0.5, 1.0).astype(sx.dtype)
+        forward = x.linear[..., a] * sy[..., b, c]
+        reverse = forward if x is y else y.linear[..., a] * sx[..., b, c]
+        return weight * (forward + reverse)
 
     coefficients = (term(i, j, k)
                     + jnp.where(i < j, term(j, i, k), 0)
@@ -440,8 +450,9 @@ def quadratic_product(x: QuadraticPolynomial, y: QuadraticPolynomial, *, collect
         + x.linear[..., :, None] * y.linear[..., None, :]
         + y.linear[..., :, None] * x.linear[..., None, :]
     )
-    lx, qx = _component_ranges(x)
-    ly, qy = _component_ranges(y)
+    if reduction != "chebyshev4":
+        lx, qx = _component_ranges(x)
+        ly, qy = _component_ranges(y)
     if reduction is not None:
         linear, cubic_radius = _chebyshev_cubic(x, y)
         a = a + linear
@@ -506,8 +517,9 @@ def quadratic_sum_products(x: QuadraticPolynomial, y: QuadraticPolynomial, *, ax
     q = jnp.sum(x.quadratic * y.constant[..., None, None] + y.quadratic * x.constant[..., None, None]
                 + x.linear[..., :, None] * y.linear[..., None, :]
                 + y.linear[..., :, None] * x.linear[..., None, :], axis=axis)
-    lx, qx = _component_ranges(x)
-    ly, qy = _component_ranges(y)
+    if reduction != "chebyshev4":
+        lx, qx = _component_ranges(x)
+        ly, qy = _component_ranges(y)
     total = lambda value: jnp.sum(value, axis=axis)
     if reduction is not None or collect_cubic:
         *cubic_index, cubic = _cubic_product_coefficients(x, y)

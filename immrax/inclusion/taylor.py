@@ -14,7 +14,7 @@ in the fiber
 This pointwise contract is stronger than containment in the model's global
 range and is what permits sound downstream composition.  ``Q`` uses ordinary
 dense storage; only its symmetric part affects the represented polynomial.
-``R`` is an :class:`Interval` shared over the source box.  Polynomial ranges
+``R`` is an :class:`Interval` shared over the source box.  Multivariate polynomial ranges
 are computed term by term, so correlations between distinct monomials are not
 used when forming a global interval.
 
@@ -354,7 +354,7 @@ def polynomial_range(x: TaylorModel) -> Interval:
 
 
 def taylor_range(x: TaylorModel) -> Interval:
-    """Termwise interval range of the represented Taylor model."""
+    """Polynomial range plus the entire Taylor remainder."""
 
     return _iadd(polynomial_range(x), x.remainder)
 

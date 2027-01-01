@@ -166,7 +166,8 @@ def test_dtype_jit_and_trace_size():
         _assert_same(jax.jit(_abs)(x), _abs(x))
         _assert_same(jax.jit(tmif(jnp.abs))(x), _abs(x))
     counts = [len(jax.make_jaxpr(_abs)(_model(np.zeros(4), np.full((4, n), 0.1))).jaxpr.eqns) for n in (1, 3, 12)]
-    assert counts[0] == counts[1] == counts[2]
+    # The one-source vertex rule may use fewer equations.
+    assert counts[0] <= counts[1] == counts[2]
 
 
 def test_interval_and_point_inputs():

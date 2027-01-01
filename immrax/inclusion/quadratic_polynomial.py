@@ -236,8 +236,26 @@ def _ranges(linear, quadratic):
             Interval(diagonal_lower - off_diagonal_radius, diagonal_upper + off_diagonal_radius))
 
 
+@jax.jit
+def _one_source(c, linear, quadratic):
+    """Exact real range of c + l*t + q*t²/2 on [-1,1].
+
+    The endpoints contribute q/2 ± |l|. The stationary point -l/q
+    is interior only for |q| > |l|, contributing -l²/(2q) to the
+    minimum for positive q or maximum for negative q. Divide first
+    so the intermediate ratio is at most one in magnitude.
+    """
+    a, q = jnp.abs(linear[..., 0]), quadratic[..., 0, 0]
+    vertex = -0.5 * (a / jnp.where(jnp.abs(q) > a, q, 1)) * a
+    return Interval(c + jnp.where(q > a, vertex, 0.5*q - a),
+                    c + jnp.where(q < -a, vertex, 0.5*q + a))
+
+
 def quadratic_range(x: QuadraticPolynomial) -> Interval:
-    """Termwise range on [-1, 1]^m."""
+    """One-source extrema or a termwise range on [-1, 1]^m."""
+
+    if x.source_size == 1:
+        return _one_source(x.constant, x.linear, x.quadratic)
 
     linear, quadratic = _component_ranges(x)
     return Interval(x.constant + (linear.lower + quadratic.lower),

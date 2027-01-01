@@ -98,9 +98,13 @@ def natif_jaxpr(jaxpr: Jaxpr, consts, *args, propagate_source_info=True) -> list
             invars = safe_map(read, eqn.invars)
             if any(isinstance(value, Interval) for value in invars):
                 try:
-                    ans = inclusion_registry[eqn.primitive](
-                        *subfuns, *invars, **bind_params
-                    )
+                    rule = inclusion_registry[eqn.primitive]
+                    if (rule is _inclusion_mul_p and eqn.primitive is lax.mul_p
+                            and eqn.invars[0] is eqn.invars[1]
+                            and jnp.issubdtype(invars[0].dtype, jnp.floating)):
+                        ans = _inclusion_square_p(invars[0])
+                    else:
+                        ans = rule(*subfuns, *invars, **bind_params)
                 except KeyError:
                     raise NotImplementedError(
                         f"{eqn.primitive} not in inclusion_registry"
@@ -1003,8 +1007,15 @@ Interval.__pow__ = _inclusion_integer_pow_p
 
 
 def _inclusion_square_p(x: Interval) -> Interval:
-    """Square an interval."""
-    return _inclusion_integer_pow_p(x, 2)
+    """Enclose a square, including multiplication of one SSA variable by itself.
+
+    The minimum is zero when zero lies inside, else the smaller endpoint
+    square. Convexity puts the maximum at an endpoint. Distinct variables
+    with identical boxes may have opposite signs and must remain independent.
+    """
+    lo, hi = x.lower**2, x.upper**2
+    crosses = (x.lower <= 0) & (x.upper >= 0)
+    return Interval(jnp.where(crosses, 0, jnp.minimum(lo, hi)), jnp.maximum(lo, hi))
 
 
 inclusion_registry[lax.square_p] = _inclusion_square_p

@@ -80,3 +80,34 @@ on the first 13 boxes. ef0eb0b and bad2e4b agree.
 * Unsupported is separate. A floating index is invalid JAX input.
   A valid scatter-multiply has no natif rule. Neither establishes a returned
   wrong bound. No claims here depend on an out-of-bounds promise.
+
+## Integration proposal and proof
+
+`python review/indices/check.py bad2e4b --corrected` injects only into
+the isolated interpreter. `correction.rules(nif)` returns primitive
+overrides. The conversion itself is `cast_bounds` plus its wrapper.
+No data-dependent Python branch or host extraction occurs in the rules.
+
+* For each active slot (or the public box), cast a singleton exactly,
+  even outside destination range. Otherwise cast endpoints only as a
+  bound when the entire input is representable. Else return the full
+  destination range. Static dtype comparisons keep thresholds expressible.
+  Hull after masking, retaining the source. Integer to bool checks zero.
+  For equal-typed addition, a wrapped endpoint moves opposite the addend's
+  sign. If neither extreme wraps the mathematical sum fits throughout.
+  If one wraps, keep exact point sums, otherwise widen.
+* A scalar source witnesses all uses of that label. Forget batched sources
+  before independent positions can be zipped. For interval addresses read
+  the hull of all table cells (and any finite fill), losing precision but
+  covering every lookup. Keep fixed reads. No assumed index monotonicity.
+* For each flat destination a real write must pass the masked membership
+  test. A write whose every live alternative is exactly that destination
+  guarantees overwrite. Otherwise include old data as well. Union all
+  possible winning updates using public hulls regardless of token, so
+  overlap, drop and arbitrary conflict order are safe. Other layouts/modes
+  use old data and every update everywhere. No write result claims a new
+  correlation. Reduction scatters explicitly decline.
+
+These are local guarantees on valid input enclosures, not a general
+soundness result for natif. Widening an address alone would still feed
+endpoint-only consumers. That is why the proposal includes consumers.

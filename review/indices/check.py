@@ -51,10 +51,15 @@ def check(nif, f, *boxes):
     missed = np.count_nonzero(~((lo <= outputs) & (outputs <= hi)).reshape(len(outputs), -1).all(1))
     print(f.__name__, f"{missed}/{len(outputs)} missed", lo, hi,
           "oracle", outputs.min(0), outputs.max(0))
+    return missed
 
 
 if __name__ == "__main__":
     implementation = load(sys.argv[1] if len(sys.argv) > 1 else "bad2e4b")
+    corrected = "--corrected" in sys.argv
+    if corrected:
+        from correction import rules
+        implementation.inclusion_registry.update(rules(implementation))
     trace = jax.make_jaxpr(place)(jnp.zeros(2, int), jnp.int64(0)).jaxpr
     assert any(e.primitive == jax.lax.convert_element_type_p
                and e.invars[0].aval.dtype == jnp.int64
@@ -65,4 +70,6 @@ if __name__ == "__main__":
     except NotImplementedError as exc:
         print("unsupported", exc)
     for case in cases:
-        check(implementation, *case)
+        missed = check(implementation, *case)
+        if corrected:
+            assert missed == 0, case

@@ -1,13 +1,4 @@
-from . import aif as aif
 from . import nif as nif
-from .affine import (
-    AffineBound,
-    affine_bound,
-    affine_bound_to_interval,
-    constant_affine_bound,
-    interval_to_affine_bound,
-)
-from .aif import affif
 from .custom_if import custom_if
 from .interval import (
     Interval,
@@ -95,12 +86,10 @@ from .taylor import (
     taylor_range,
     taylor_relu,
     taylor_relu_product,
-    taylor_to_affine,
     tmif,
 )
 
 __all__ = [
-    "AffineBound",
     "Corner",
     "Interval",
     "Permutation",
@@ -109,17 +98,12 @@ __all__ = [
     "QuadraticEndpointPair",
     "TaylorModel",
     "UnsupportedPairPrimitive",
-    "affif",
-    "affine_bound",
-    "affine_bound_to_interval",
     "argmin_select",
-    "aif",
     "all_corners",
     "all_permutations",
     "append_pair_sources",
     "append_taylor_sources",
     "bot_corner",
-    "constant_affine_bound",
     "constant_pair",
     "constant_taylor_model",
     "custom_if",
@@ -136,7 +120,6 @@ __all__ = [
     "icopy",
     "interval",
     "interval_intersect",
-    "interval_to_affine_bound",
     "interval_union",
     "interval_taylor_model",
     "inflate_taylor_remainder",
@@ -177,7 +160,6 @@ __all__ = [
     "taylor_range",
     "taylor_relu",
     "taylor_relu_product",
-    "taylor_to_affine",
     "tmif",
     "two_corners",
     "two_permutations",

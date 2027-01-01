@@ -28,7 +28,6 @@ from immrax.inclusion.taylor import (
     taylor_inclusion_margins,
     taylor_range,
     taylor_relu,
-    taylor_to_affine,
     tmif,
 )
 
@@ -567,7 +566,7 @@ def test_positive_sqrt_and_power_rules_contain_samples():
     _assert_contains(taylor_range(negative_power), np.asarray(argument_samples) ** -0.5)
 
 
-def test_vector_range_and_one_time_affine_conversion_contain_polynomial():
+def test_vector_range_contain_polynomial():
     seed = normalized_taylor_seed(jnp.array([-0.2, -0.4]), jnp.array([0.3, 0.1]))
     value = tmif(lambda z: jnp.stack((z[0] * z[1] + z[0], z[0] ** 2 - 0.5 * z[1])))(
         seed
@@ -578,17 +577,6 @@ def test_vector_range_and_one_time_affine_conversion_contain_polynomial():
     )
     _assert_contains(taylor_range(value), samples)
 
-    affine = taylor_to_affine(value)
-    np.testing.assert_array_equal(affine.domain_lower, -jnp.ones(value.source_size))
-    np.testing.assert_array_equal(affine.domain_upper, jnp.ones(value.source_size))
-    lower_planes = np.einsum(
-        "pn,...n->p...", source_samples, np.asarray(affine.lower_coeff)
-    ) + np.asarray(affine.lower_bias)
-    upper_planes = np.einsum(
-        "pn,...n->p...", source_samples, np.asarray(affine.upper_coeff)
-    ) + np.asarray(affine.upper_bias)
-    assert np.all(lower_planes <= samples + 1e-12)
-    assert np.all(samples <= upper_planes + 1e-12)
 
 
 def test_dot_general_with_two_taylor_operands_contains_samples():

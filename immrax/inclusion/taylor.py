@@ -50,7 +50,6 @@ from jax._src import ad_util
 from jax._src.core import Literal
 from jax.tree_util import register_pytree_node_class
 
-from .affine import AffineBound
 from .interval import Interval
 
 
@@ -627,28 +626,6 @@ def taylor_range(x: TaylorModel) -> Interval:
     """Termwise interval range of the represented Taylor model."""
 
     return _iadd(polynomial_range(x), x.remainder)
-
-
-def taylor_to_affine(x: TaylorModel) -> AffineBound:
-    """Keep the linear polynomial and absorb quadratic/remainder into biases.
-
-    This conversion preserves the termwise global interval produced by
-    :func:`taylor_range`, but it discards the pointwise shape of the quadratic
-    polynomial.  In particular, a model with a zero linear coefficient becomes
-    a pair of constant affine planes even when its quadratic term varies
-    strongly over the source box.
-    """
-
-    _, quadratic = _component_ranges(x)
-    discarded = _iadd(quadratic, x.remainder)
-    return AffineBound(
-        x.linear,
-        x.constant + discarded.lower,
-        x.linear,
-        x.constant + discarded.upper,
-        -jnp.ones((x.source_size,), dtype=x.dtype),
-        jnp.ones((x.source_size,), dtype=x.dtype),
-    )
 
 
 def evaluate_polynomial(x: TaylorModel, sources) -> jax.Array:
@@ -2114,8 +2091,7 @@ def tmif(function: Callable[..., Any]) -> Callable[..., Any]:
     """Create an eager experimental Taylor-model transform for ``function``.
 
     The current wrapper is intended for positional Taylor-model inputs and the
-    flat array output used by the hinge residual.  It is not a replacement for
-    the general ``affif`` API and does not alter affine inclusion behavior.
+    flat array output used by the hinge residual.
     """
 
     @wraps(function)

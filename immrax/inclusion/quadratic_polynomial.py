@@ -198,27 +198,6 @@ def constant_quadratic(value, source_size) -> QuadraticPolynomial:
     )
 
 
-def normalized_quadratic_seed(lower, upper) -> QuadraticPolynomial:
-    """Affine map from [-1, 1]^m onto one physical box; poison invalid boxes."""
-
-    lower, upper = jnp.asarray(lower), jnp.asarray(upper)
-    if lower.shape != upper.shape:
-        raise ValueError("seed endpoints must have equal shapes")
-    if lower.ndim != 1 or lower.size == 0:
-        raise ValueError("the seed requires one nonempty vector input")
-    valid = jnp.all(jnp.isfinite(lower) & jnp.isfinite(upper)) & jnp.all(lower <= upper)
-    center = (lower + upper) / 2
-    radius = (upper - lower) / 2
-    m = center.size
-    dtype = jnp.result_type(center, float)
-    poison = jnp.asarray(jnp.nan, dtype=dtype)
-    return QuadraticPolynomial(
-        jnp.where(valid, center.astype(dtype), poison),
-        jnp.where(valid, jnp.diag(radius.astype(dtype)), poison),
-        jnp.zeros((m, m, m), dtype=dtype),
-    )
-
-
 def evaluate_quadratic(x: QuadraticPolynomial, sources) -> jax.Array:
     """Evaluate at one normalized source point of shape ``(source_size,)``."""
 

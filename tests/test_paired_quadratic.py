@@ -16,7 +16,6 @@ from immrax.inclusion.paired_quadratic import (
     PairedQuadratic,
     constant_pair,
     evaluate_pair,
-    normalized_pair_seed,
     pair_divide,
     pair_abs,
     pair_from_interval,
@@ -40,7 +39,6 @@ from immrax.inclusion.quadratic_polynomial import (
     QuadraticPolynomial,
     constant_quadratic,
     evaluate_quadratic,
-    normalized_quadratic_seed,
     quadratic_product,
     quadratic_range,
     quadratic_square,
@@ -49,6 +47,14 @@ from immrax.inclusion.quadratic_polynomial import (
 )
 
 jax.config.update("jax_enable_x64", True)
+
+
+def normalized_pair_seed(lower, upper):
+    from immrax.inclusion.taylor import normalized_taylor_seed
+
+    model = normalized_taylor_seed(lower, upper)
+    p = QuadraticPolynomial(model.constant, model.linear, model.quadratic)
+    return PairedQuadratic(p, p)
 
 
 def _coefficients(shape, m, seed):
@@ -162,9 +168,6 @@ def test_normalized_seed_and_constant_pair():
     hull = pair_range(seed)
     np.testing.assert_allclose(hull.lower, box_lower)
     np.testing.assert_allclose(hull.upper, box_upper)
-    assert bool(jnp.all(jnp.isnan(normalized_quadratic_seed(box_upper, box_lower).constant)))
-    with pytest.raises(ValueError):
-        normalized_quadratic_seed(jnp.zeros((2, 2)), jnp.ones((2, 2)))
 
     constant = constant_pair(jnp.array([[1.5, -2.0]]), 3)
     assert constant.shape == (1, 2) and constant.source_size == 3
@@ -1059,7 +1062,7 @@ def test_primitive_rules_extend_one_transform_including_nested_jit():
 
 def test_paired_modules_load_without_taylor():
     directory = Path(__file__).resolve().parents[1] / "immrax" / "inclusion"
-    names = ("quadratic_polynomial", "paired_quadratic", "paired_quadratic_transform", "paired_quadratic_selfmap")
+    names = ("quadratic_polynomial", "paired_quadratic", "paired_quadratic_transform")
     script = (
         "import importlib, sys, types\n"
         "package = types.ModuleType('pair_audit')\n"

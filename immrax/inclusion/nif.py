@@ -21,6 +21,7 @@ from jax.extend.core import Primitive
 from jax._src.lax import linalg as LA
 
 # TODO: import only necessary things
+from ._jaxpr import scan
 from immrax.inclusion.interval import Interval, interval
 from functools import partial
 
@@ -502,86 +503,16 @@ inclusion_registry[lax.scatter_p] = _inclusion_scatter_p
 
 def _inclusion_pjit_p(*args, **bind_params) -> Interval:
     """For now, this ignores a pjit_p and returns the evaluation of the jaxpr."""
-    # TODO: Do we need to implement consts here?
     bind_jaxpr = bind_params.pop("jaxpr")
     if isinstance(bind_jaxpr, jax.extend.core.ClosedJaxpr):
-        bind_jaxpr = bind_jaxpr.jaxpr
+        return natif_jaxpr(bind_jaxpr.jaxpr, bind_jaxpr.consts, *args)
     return natif_jaxpr(bind_jaxpr, [], *args)
 
 
 inclusion_registry[jax._src.pjit.jit_p] = _inclusion_pjit_p
 
 
-def _inclusion_scan_p(*args, **bind_params):
-    bind_jaxpr = bind_params["jaxpr"]
-    if isinstance(bind_jaxpr, jax.extend.core.ClosedJaxpr):
-        consts = list(bind_jaxpr.consts)
-        bind_jaxpr = bind_jaxpr.jaxpr
-    else:
-        consts = []
-
-    num_consts = bind_params["num_consts"]
-    num_carry = bind_params["num_carry"]
-    length = bind_params["length"]
-    reverse = bind_params.get("reverse", False)
-
-    # Flat argument structure for scan_p:
-    #   args = consts_from_args + carry + xs
-    scan_consts = list(args[:num_consts])
-    carry = list(args[num_consts:num_consts + num_carry])
-    xs = list(args[num_consts + num_carry:])
-
-    # If jaxpr came as ClosedJaxpr, prefer its embedded consts unless empty.
-    if len(consts) == 0:
-        consts = scan_consts
-
-    def _slice_x(x, i):
-        if isinstance(x, Interval):
-            return Interval(x.lower[i], x.upper[i])
-        else:
-            return x[i]
-
-    def _stack_seq(seq):
-        # seq is a list over time of values, where each value may be Interval or array
-        first = seq[0]
-        if isinstance(first, Interval):
-            return Interval(
-                jnp.stack([v.lower for v in seq], axis=0),
-                jnp.stack([v.upper for v in seq], axis=0),
-            )
-        else:
-            return jnp.stack(seq, axis=0)
-
-    ys_over_time = None
-
-    indices = range(length - 1, -1, -1) if reverse else range(length)
-
-    for i in indices:
-        x_t = [_slice_x(x, i) for x in xs]
-        invals = [*consts, *carry, *x_t]
-
-        outvals = list(natif_jaxpr(bind_jaxpr, [], *invals))
-
-        new_carry = outvals[:num_carry]
-        y_t = outvals[num_carry:]
-
-        carry = new_carry
-
-        if ys_over_time is None:
-            ys_over_time = [[] for _ in range(len(y_t))]
-        for k, yk in enumerate(y_t):
-            ys_over_time[k].append(yk)
-
-    if ys_over_time is None:
-        ys = []
-    else:
-        if reverse:
-            ys_over_time = [list(reversed(vs)) for vs in ys_over_time]
-        ys = [_stack_seq(vs) for vs in ys_over_time]
-
-    return [*carry, *ys]
-
-inclusion_registry[lax.scan_p] = _inclusion_scan_p
+inclusion_registry[lax.scan_p] = partial(scan, natif_jaxpr)
 
 
 def _inclusion_while_p(*args, **bind_params):

@@ -1076,4 +1076,4 @@ def test_paired_modules_load_without_taylor():
         "print(sorted(n for n in sys.modules if n.startswith('pair_audit.')))\n"
     )
     loaded = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
-    assert eval(loaded.stdout) == sorted(["pair_audit.interval"] + [f"pair_audit.{name}" for name in names])
+    assert eval(loaded.stdout) == sorted(["pair_audit.interval", "pair_audit._jaxpr"] + [f"pair_audit.{name}" for name in names])

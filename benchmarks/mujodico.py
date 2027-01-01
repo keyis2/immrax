@@ -85,12 +85,6 @@ def scan(x):
     return lax.scan(step, x, jnp.arange(30.)[:, None] / 100)[0]
 
 
-def expanded_scan(x):
-    for force in jnp.arange(30.)[:, None] / 100:
-        x, _ = step(x, force)
-    return x
-
-
 CASES = {
     chain: [0.1] * 7, solve: [0.2, 0.1, 0.3], cone: [0.5, 0.4, 0.3],
     rotations: [0.1, 0.2, -0.1, 0.3], scan: [1., 0.],
@@ -129,7 +123,7 @@ def equations(obj):
 def measure(f, transform, center):
     implementation = f
     if transform is not natif:
-        implementation = {solve: block_solve, scan: expanded_scan}.get(f, f)
+        implementation = block_solve if f is solve else f
     x = jnp.array(center)
     args = jax.block_until_ready((x - 0.001, x + 0.001))
     jax.clear_caches()

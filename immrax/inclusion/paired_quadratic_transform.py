@@ -17,7 +17,7 @@ where it is not. Callers extend the registry for one transform through
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import wraps
+from functools import partial, wraps
 from math import prod
 from typing import Any
 
@@ -27,6 +27,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.extend.core import Literal, primitives
 
+from ._jaxpr import scan
 from .interval import Interval
 from .paired_quadratic import (
     PairedQuadratic,
@@ -409,6 +410,9 @@ def pair_jaxpr(jaxpr, consts, *args, registry=None, source_size=None) -> list[An
                 closed = equation.params["jaxpr"]
                 answer = pair_jaxpr(closed.jaxpr, closed.consts, *inputs,
                                                      registry=registry, source_size=source_size)
+            elif equation.primitive is lax.scan_p and lax.scan_p not in registry:
+                evaluate = partial(pair_jaxpr, registry=registry, source_size=source_size)
+                answer = scan(evaluate, *inputs, **equation.params)
             elif (rule := registry.get(equation.primitive)) is None:
                 raise UnsupportedPairPrimitive(equation.primitive)
             else:

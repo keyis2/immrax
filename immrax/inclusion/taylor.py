@@ -50,6 +50,7 @@ from jax._src import ad_util
 from jax._src.core import Literal
 from jax.tree_util import register_pytree_node_class
 
+from ._jaxpr import scan
 from .interval import Interval
 
 
@@ -1342,6 +1343,7 @@ def register_taylor_rule(primitive, rule: Callable[..., Any]) -> None:
 
 taylor_inclusion_registry.update(
     {
+        lax.scan_p: lambda *xs, **params: scan(taylor_jaxpr, *xs, **params),
         lax.add_p: _add,
         ad_util.add_any_p: _add,
         lax.sub_p: _sub,

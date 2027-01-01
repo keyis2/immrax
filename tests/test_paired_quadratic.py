@@ -319,11 +319,10 @@ def test_reduced_product_contains_samples_with_broadcast_jit_and_vmap(m, policy)
     options = {"collect_cubic": True} if policy == "collected" else {"reduction": policy}
     product = lambda x, y: quadratic_product(x, y, **options)
     eager = product(x, y)
-    compiled = jax.jit(product)(x, y)
+    # One compiled batch exercises JIT and vmap for each policy and dimension.
     mapped = jax.jit(jax.vmap(product, in_axes=(0, None)))(x, y)
-    for expected in (compiled, mapped):
-        for a, b in zip(jax.tree.leaves(eager), jax.tree.leaves(expected)):
-            np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-13)
+    for a, b in zip(jax.tree.leaves(eager), jax.tree.leaves(mapped)):
+        np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-13)
     sources = np.random.default_rng(183).uniform(-1, 1, size=(71, m))
     if m:
         sources[0], sources[1] = -1, 1
@@ -497,12 +496,13 @@ def test_fused_dot_general_batch_multiple_empty_and_no_contraction_axes():
     b = constant_pair(jnp.arange(48., dtype=jnp.float64).reshape(3, 2, 2, 4), 1)
     dimensions = (((3, 2), (0, 1)), ((1,), (2,)))
     function = lambda a, b: lax.dot_general(a, b, dimensions)
-    actual = pqif(function)(a, b)
+    run = jax.jit(pqif(function))
+    actual = run(a, b)
     expected = function(a.lower.constant, b.lower.constant)
     np.testing.assert_array_equal(actual.lower.constant, expected)
     _assert_same(actual.lower, actual.upper)
     bad = PairedQuadratic(a.lower, a.upper, a.valid.at[0, 1, 0, 0].set(False))
-    valid = pqif(function)(bad, b).valid
+    valid = run(bad, b).valid
     np.testing.assert_array_equal(valid, np.broadcast_to([[[True], [True]], [[False], [True]]], (2, 2, 4)))
     # Empty contraction has the additive identity and no contributing invalid
     # entries; no contraction axes instead gives an uncertain outer product.
@@ -540,15 +540,17 @@ def test_fused_pair_sum_contains_samples_never_loosens_and_traces(m, policy):
         lower, upper = evaluate_pair(pair, z)
         return .5 * (lower + upper) + t * .5 * (upper - lower)
 
-    for z, sx, sy in zip(sources, tx, ty):
+    def contains(z, sx, sy):
         value = jnp.sum(concrete(x, sx[:, :1], z) * concrete(y, sy, z), axis=0)
         lower, upper = evaluate_pair(fused, z)
-        assert bool(jnp.all((value >= lower - 1e-11) & (value <= upper + 1e-11)))
+        return jnp.all((value >= lower - 1e-11) & (value <= upper + 1e-11))
+
+    assert jnp.all(jax.vmap(contains)(sources, tx, ty))
     function = lambda x, y: pair_sum_products(x, y, axis=0, **options)
     batch = _pair((2, 4, 1), m, 214)
-    compiled = jax.jit(function)(x, y)
+    batch = jax.tree.map(lambda a, b: a.at[0].set(b), batch, x)
     mapped = jax.jit(jax.vmap(function, in_axes=(0, None)))(batch, y)
-    for expected, actual in ((fused, compiled), (function(batch[1], y), mapped[1])):
+    for expected, actual in ((fused, mapped[0]), (function(batch[1], y), mapped[1])):
         for left, right in zip(jax.tree.leaves(expected), jax.tree.leaves(actual)):
             np.testing.assert_allclose(left, right, rtol=1e-13, atol=1e-13)
     with pytest.raises(ValueError, match="out of range"):
@@ -667,14 +669,11 @@ def test_nonlinear_rules_under_jit_and_outer_vmap(name):
     xs = [_pair((3,), 3, seed) for seed in (30, 31, 32)]
     ds = [_signed_pair(1.0, (3,), seed) for seed in (33, 34, 35)]
     eager = operation(xs[0], ds[0])
-    jitted = jax.jit(operation)(xs[0], ds[0])
-    for first, second in zip(jax.tree.leaves(jitted), jax.tree.leaves(eager)):
-        np.testing.assert_allclose(first, second, rtol=1e-13, atol=1e-14)
     stack = lambda values: jax.tree.map(lambda *leaves: jnp.stack(leaves), *values)
     batched = jax.jit(jax.vmap(operation))(stack(xs), stack(ds))
     assert batched.shape == (3, 3)
     for index in range(3):
-        single = operation(xs[index], ds[index])
+        single = eager if index == 0 else operation(xs[index], ds[index])
         for first, second in zip(jax.tree.leaves(batched[index]), jax.tree.leaves(single)):
             np.testing.assert_allclose(first, second, rtol=1e-13, atol=1e-14)
 
@@ -788,7 +787,7 @@ def test_transform_fixtures_exercise_every_registered_primitive():
 
 def test_pqif_vector_function_contains_samples():
     x, y = _vector_inputs()
-    native = pqif(_vector_function)(x, y)
+    native = jax.jit(pqif(_vector_function))(x, y)
     assert bool(jnp.all(native.valid))
     assert _transform_margin(native, _vector_function, (x, y)) >= -1e-12
     # Dynamic indexing x[-1] must equal the static x[2] path.
@@ -799,7 +798,7 @@ def test_pqif_vector_function_contains_samples():
 
 def test_pqif_matrix_function_contains_samples_and_scales_point_matrices_exactly():
     a, b, p = _matrix_inputs()
-    native = pqif(_matrix_function)(a, b, p)
+    native = jax.jit(pqif(_matrix_function))(a, b, p)
     assert bool(jnp.all(native.valid))
     # A point matrix times a pair is an exact signed scaling: a singleton stays a singleton.
     singleton = normalized_pair_seed(-jnp.ones(3), jnp.ones(3))
@@ -815,8 +814,6 @@ def test_pqif_under_jit_and_outer_vmap(name):
     transformed = pqif(function)
     inputs = [make(seed) for seed in (50, 52, 54)]
     eager = [transformed(*args) for args in inputs]
-    for first, second in zip(jax.tree.leaves(jax.jit(transformed)(*inputs[0])), jax.tree.leaves(eager[0])):
-        np.testing.assert_allclose(first, second, rtol=1e-13, atol=1e-13)
     stacked = [jax.tree.map(lambda *leaves: jnp.stack(leaves), *(args[i] for args in inputs))
                for i in range(len(inputs[0]))]
     batched = jax.jit(jax.vmap(transformed))(*stacked)

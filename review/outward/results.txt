@@ -1,0 +1,39 @@
+9401d31a5b8aec94e3bb9f15666ae90cc6b1b226 JAX 0.8.1 jaxlib 0.8.1 CPU x64 numpy 2.3.5
+finite intervals per function 1138
+sin signed zero endpoints [(-0.0, -0.0), (0.0, 0.0), (-0.0, 0.0), (-0.0, 0.0)] nonfinite hulls 6
+sin 0x1.0000000000000p+0 0x1.aed548f090ceep-1 signed endpoint error -1.7768450929E-18
+sin 0x1.0000000000000p+53 -0x1.b2a66c8f35586p-1 signed endpoint error 1.2083179007E-17
+sin 0x0.0000000000001p-1022 0x0.0000000000001p-1022 signed endpoint error 2.0100308372E-971
+cos signed zero endpoints [(1.0, 1.0), (1.0, 1.0), (1.0, 1.0), (1.0, 1.0)] nonfinite hulls 6
+cos 0x1.0000000000000p+0 0x1.14a280fb5068cp-1 signed endpoint error 4.7609546126E-17
+cos 0x1.0000000000000p+53 -0x1.0e9918bb35aacp-1 signed endpoint error 3.5407039617E-17
+cos 0x0.0000000000001p-1022 0x1.0000000000000p+0 signed endpoint error 1.2205043120E-647
+endpoint abs (uses) 4504 worst 5.5160749989E-17 sin 0x1.000000000000ap+54 0x1.000000000000ap+54 got (-0.9273228319288392,)
+classification inward 7 worst 1.2205043120E-647 cos -0x0.0000000000001p-1022 0x0.0000000000001p-1022 got (0.0, 0.0)
+classification outward 17 worst 5.1721169128E-32 cos 0x1.921fb54442d19p+1 0x1.2d97c7f3321d2p+3 got (1.0, 1.0)
+assembly inward 12 worst 4.9406564584E-324 sin 0x0.0000000000001p-1022 0x0.0000000000001p-1022 got (0.0, 0.0)
+natural inward 948 worst 5.5160749989E-17 sin 0x1.000000000000ap+54 0x1.000000000000ap+54 got (-0.9273228319288392, -0.9273228319288392)
+paired inward 940 worst 1.3054511829E+0 cos 0x1.000000000000cp+53 0x1.000000000000dp+53 got (0.3054511828857493, -0.9929525887599969)
+paired reversed 13 worst 1.2984037716E+0 cos 0x1.000000000000cp+53 0x1.000000000000dp+53 got (0.3054511828857493, -0.9929525887599969)
+guarded natural inward 0 resolved
+guarded paired inward 0 resolved
+guarded nonconstant pairs, 16 end fibers and invalid flags checked
+batch, multiple contractions and outer product exact
+signed scales, crossed remainders, converted mask and mismatch rejection checked
+top times 2.0 raw R -inf inf lifted R NaN
+top times -2.0 raw R -inf inf lifted R NaN
+top times 0.0 raw R nan nan lifted R NaN
+top times -0.0 raw R nan nan lifted R NaN
+top times inf raw R -inf inf lifted R NaN
+top times nan raw R nan nan lifted R NaN
+negative zero linear sign bit True
+FP64 product short by 4.930380657631324e-32 sum at z=1 short by 1.1102230246251565e-16
+mixed linear raw/lifted float32 1.0 float64 1.0000000596046448 gap 5.960464477539063e-08
+preferred output point/model float64 float32
+guarded mixed operands agree with lift on both sides
+component ranges, dyadic grid (81 sources), policies and rejections checked
+range at (1,0) short by 1.1102230246251565e-16 valid ordered singleton
+vertex lower -0.16666666666666666 signed error 9.25185853854297e-18 upper 2.5
+guarded vertex lower -0.16666666666666677 plus sign, cancellation and ties checked
+paired dot validity [True, False]
+process CPU seconds 51.985

@@ -301,172 +301,68 @@ def _inclusion_broadcast_in_dim_p(x, **kwargs):
     lower = lax.broadcast_in_dim_p.bind(discrete.lower, **scenario_kwargs)
     upper = lax.broadcast_in_dim_p.bind(discrete.upper, **scenario_kwargs)
     mask = lax.broadcast_in_dim_p.bind(discrete.mask, **scenario_kwargs)
-    return _with_discrete_enclosure(
-        out, lower, upper, mask, discrete.source, tighten=False
-    )
+    # Different broadcasts need not pair choices from the same reduced row.
+    source = discrete.source if x.size == 1 else object()
+    return _with_discrete_enclosure(out, lower, upper, mask, source, tighten=False)
 
 
-def _inclusion_dynamic_slice_p(operand, *start_indices, **kwargs):
-    """Hull slices over the finite index choices retained by argmin/argmax."""
-    operand = interval(operand)
-    uncertain = [
-        (i, _discrete_enclosure(index))
-        for i, index in enumerate(start_indices)
-        if _discrete_enclosure(index) is not None
-    ]
-    if len(uncertain) != 1:
-        return _make_inclusion_passthrough_p(lax.dynamic_slice_p)(
-            operand, *start_indices, **kwargs
-        )
+def _at_indices(apply, *indices, offsets=None):
+    """Use fixed addresses or one scalar finite choice per output, never two endpoints."""
+    positions = [i for i, x in enumerate(indices) if isinstance(x, Interval)]
+    if not positions:
+        return apply(*indices)
+    k = positions[0]
+    d = _discrete_enclosure(indices[k])
+    width = indices[k].size if offsets is None else indices[k].shape[-1]
+    if len(positions) != 1 or width != 1 or d is None:
+        raise NotImplementedError("index needs a fixed address or scalar finite choices")
 
-    uncertain_position, discrete = uncertain[0]
-    if discrete.lower.ndim != 1:
-        raise NotImplementedError(
-            "dynamic_slice currently supports scalar argmin/argmax indices"
-        )
+    # A choice can itself acquire width, e.g. by adding an interval offset.
+    # Ignore the dummy address in that case. Use public operand and update
+    # hulls for every choice, without assuming any correlation with the index.
+    def output_mask(mask):
+        if offsets is None:
+            return mask.reshape(-1)
+        # Gather inserts window dimensions between the batch dimensions.
+        return jnp.expand_dims(mask[..., 0, :], offsets)
 
-    scenario_lowers = []
-    scenario_uppers = []
-    for scenario in range(discrete.lower.shape[-1]):
-        starts = [
-            index.lower if isinstance(index, Interval) else index
-            for index in start_indices
-        ]
-        starts[uncertain_position] = discrete.lower[scenario]
-        scenario_lowers.append(
-            lax.dynamic_slice_p.bind(operand.lower, *starts, **kwargs)
-        )
-        scenario_uppers.append(
-            lax.dynamic_slice_p.bind(operand.upper, *starts, **kwargs)
-        )
+    point = d.mask & (d.lower == d.upper)
+    addresses = jnp.where(point, d.lower, 0)
+    live, known = output_mask(d.mask), output_mask(point)
+    results = []
+    for i in range(live.shape[-1]):
+        value = apply(*indices[:k], addresses[..., i], *indices[k + 1:])
+        results.append(_top_if(~known[..., i], value))
+    lower = jnp.stack([r.lower for r in results], axis=-1)
+    upper = jnp.stack([r.upper for r in results], axis=-1)
+    return Interval(*_masked_hull(lower, upper, live))
 
-    lower = jnp.moveaxis(jnp.stack(scenario_lowers), 0, -1)
-    upper = jnp.moveaxis(jnp.stack(scenario_uppers), 0, -1)
-    mask = jnp.broadcast_to(discrete.mask, lower.shape)
-    out = Interval(lower[..., 0], upper[..., 0])
-    return _with_discrete_enclosure(out, lower, upper, mask, discrete.source)
+
+def _inclusion_dynamic_slice_p(operand, *starts, **kwargs):
+    read = _make_inclusion_passthrough_p(lax.dynamic_slice_p)
+    return _at_indices(lambda *i: read(operand, *i, **kwargs), *starts)
 
 
 def _inclusion_gather_p(operand, start_indices, **kwargs):
-    """Hull gather results over retained finite index choices."""
-    operand = interval(operand)
-    discrete = _discrete_enclosure(start_indices)
-    if discrete is None:
-        return _make_inclusion_passthrough_p(lax.gather_p)(
-            operand, start_indices, **kwargs
-        )
-
-    scenario_lowers = []
-    scenario_uppers = []
-    for scenario in range(discrete.lower.shape[-1]):
-        indices = discrete.lower[..., scenario]
-        scenario_lowers.append(lax.gather_p.bind(operand.lower, indices, **kwargs))
-        scenario_uppers.append(lax.gather_p.bind(operand.upper, indices, **kwargs))
-
-    lower = jnp.moveaxis(jnp.stack(scenario_lowers), 0, -1)
-    upper = jnp.moveaxis(jnp.stack(scenario_uppers), 0, -1)
-    # Gather output positions inherit the candidate mask of the corresponding
-    # index position.  Broadcasting handles scalar and common advanced-index
-    # forms; if JAX produces a more exotic layout, conservatively retain all
-    # enumerated scenarios.
-    try:
-        # The penultimate dimension is gather's index-vector dimension; all
-        # components of an index vector must belong to the same scenario.
-        candidate_mask = (
-            jnp.all(discrete.mask, axis=-2)
-            if discrete.mask.ndim >= 2
-            else discrete.mask
-        )
-        mask = jnp.broadcast_to(candidate_mask, lower.shape)
-    except ValueError:
-        mask = jnp.ones_like(lower, dtype=jnp.bool_)
-    out = Interval(lower[..., 0], upper[..., 0])
-    return _with_discrete_enclosure(out, lower, upper, mask, discrete.source)
+    read = _make_inclusion_passthrough_p(lax.gather_p)
+    if isinstance(start_indices, Interval):
+        kwargs.update(unique_indices=False, indices_are_sorted=False)
+    return _at_indices(lambda i: read(operand, i, **kwargs), start_indices,
+                       offsets=kwargs["dimension_numbers"].offset_dims)
 
 
-def _inclusion_scatter_p(operand, scatter_indices, updates, **kwargs):
-    """Propagate retained finite index choices through replacement scatter."""
-    operand = interval(operand)
-    updates = interval(updates)
-    discrete = _discrete_enclosure(scatter_indices)
-    if discrete is None:
-        return _make_inclusion_passthrough_p(lax.scatter_p)(
-            operand, scatter_indices, updates, **kwargs
-        )
-
-    scenario_count = discrete.lower.shape[-1]
-    operand_scenarios = _scenario_bounds(
-        operand, discrete.source, scenario_count
-    )
-    update_scenarios = _scenario_bounds(
-        updates, discrete.source, scenario_count
-    )
-
-    def drop_unmatched_correlation(value):
-        # A different discrete source has no justified scenario pairing with
-        # the scatter index.  Reuse its already-sound public hull in every
-        # index scenario, which represents the Cartesian product rather than
-        # independently scattering unrelated lower and upper endpoints.
-        mask = jnp.ones(
-            value.shape + (scenario_count,), dtype=jnp.bool_
-        )
-        return value.lower[..., None], value.upper[..., None], mask
-
-    if operand_scenarios is None:
-        operand_scenarios = drop_unmatched_correlation(operand)
-    if update_scenarios is None:
-        update_scenarios = drop_unmatched_correlation(updates)
-
-    operand_lower, operand_upper, operand_mask = operand_scenarios
-    update_lower, update_upper, update_mask = update_scenarios
-    operand_lower = jnp.broadcast_to(
-        operand_lower, operand.shape + (scenario_count,)
-    )
-    operand_upper = jnp.broadcast_to(
-        operand_upper, operand.shape + (scenario_count,)
-    )
-    update_lower = jnp.broadcast_to(
-        update_lower, updates.shape + (scenario_count,)
-    )
-    update_upper = jnp.broadcast_to(
-        update_upper, updates.shape + (scenario_count,)
-    )
-
-    def scatter_one(values, indices, replacements):
-        return lax.scatter_p.bind(values, indices, replacements, **kwargs)
-
-    lower = jnp.moveaxis(
-        jax.vmap(scatter_one)(
-            jnp.moveaxis(operand_lower, -1, 0),
-            jnp.moveaxis(discrete.lower, -1, 0),
-            jnp.moveaxis(update_lower, -1, 0),
-        ),
-        0,
-        -1,
-    )
-    upper = jnp.moveaxis(
-        jax.vmap(scatter_one)(
-            jnp.moveaxis(operand_upper, -1, 0),
-            jnp.moveaxis(discrete.upper, -1, 0),
-            jnp.moveaxis(update_upper, -1, 0),
-        ),
-        0,
-        -1,
-    )
-
-    def scenario_active(mask):
-        if mask.ndim == 1:
-            return mask
-        return jnp.all(mask, axis=tuple(range(mask.ndim - 1)))
-
-    active = scenario_active(discrete.mask)
-    active = jnp.logical_and(active, scenario_active(operand_mask))
-    active = jnp.logical_and(active, scenario_active(update_mask))
-    mask = jnp.broadcast_to(active, lower.shape)
-    out = Interval(lower[..., 0], upper[..., 0])
-    return _with_discrete_enclosure(
-        out, lower, upper, mask, discrete.source
-    )
+def _scatter(primitive, operand, indices, updates, **kwargs):
+    if primitive is not lax.scatter_p and isinstance(indices, Interval):
+        raise NotImplementedError("reduction scatter needs fixed indices")
+    if primitive is lax.scatter_p and kwargs.get("update_jaxpr") is not None:
+        raise NotImplementedError("replacement scatter only")
+    if primitive in (lax.scatter_p, lax.scatter_add_p):
+        if indices.size != indices.shape[-1] and not kwargs["unique_indices"]:
+            raise NotImplementedError("scatter needs nonoverlapping writes")
+        if primitive is lax.scatter_add_p and not jnp.issubdtype(operand.dtype, jnp.floating):
+            raise NotImplementedError("scatter-add needs floating updates")
+    write = _make_inclusion_passthrough_p(primitive)
+    return _at_indices(lambda i: write(operand, i, updates, **kwargs), indices)
 
 
 # We would like to passthrough array operations like reshaping, slicing, etc.
@@ -477,9 +373,6 @@ _add_passthrough_to_registry(lax.split_p)
 _add_passthrough_to_registry(lax.squeeze_p)
 _add_passthrough_to_registry(lax.transpose_p)
 _add_passthrough_to_registry(lax.concatenate_p)
-_add_passthrough_to_registry(lax.scatter_add_p)
-_add_passthrough_to_registry(lax.scatter_max_p)
-_add_passthrough_to_registry(lax.scatter_min_p)
 _add_passthrough_to_registry(lax.iota_p)
 _add_passthrough_to_registry(lax.stop_gradient_p)
 _add_passthrough_to_registry(lax.reduce_max_p)
@@ -498,7 +391,8 @@ inclusion_registry[lax.argmax_p] = _inclusion_argmax_p
 inclusion_registry[lax.broadcast_in_dim_p] = _inclusion_broadcast_in_dim_p
 inclusion_registry[lax.dynamic_slice_p] = _inclusion_dynamic_slice_p
 inclusion_registry[lax.gather_p] = _inclusion_gather_p
-inclusion_registry[lax.scatter_p] = _inclusion_scatter_p
+for _primitive in (lax.scatter_p, lax.scatter_add_p, lax.scatter_min_p, lax.scatter_max_p):
+    inclusion_registry[_primitive] = partial(_scatter, _primitive)
 
 def _inclusion_pjit_p(*args, **bind_params) -> Interval:
     """For now, this ignores a pjit_p and returns the evaluation of the jaxpr."""
@@ -880,10 +774,29 @@ def _inclusion_not_p(x) -> Interval:
 
 
 def _inclusion_convert_element_type_p(x, **kwargs) -> Interval:
-    out = _make_inclusion_passthrough_p(lax.convert_element_type_p)(x, **kwargs)
-    if isinstance(x, Interval):
-        out = _copy_predicate_metadata(out, x)
-    return out
+    cast = _make_inclusion_passthrough_p(lax.convert_element_type_p)
+    dst = kwargs["new_dtype"]
+    if dst == jnp.bool_:
+        # An interior zero maps to False even when both endpoints are True.
+        return Interval((x.lower > 0) | (x.upper < 0),
+                        (x.lower != 0) | (x.upper != 0))
+    if jnp.issubdtype(x.dtype, jnp.integer) and jnp.issubdtype(dst, jnp.integer):
+        src, target = jnp.iinfo(x.dtype), jnp.iinfo(dst)
+        d = _discrete_enclosure(x)
+        bounds = x if d is None else Interval(d.lower, d.upper)
+        out = cast(bounds, **kwargs)
+        # A narrowing or signedness change can wrap inside the box. Only
+        # compare with thresholds representable in the source dtype.
+        outside = jnp.zeros_like(bounds.lower, dtype=bool)
+        if target.min > src.min:
+            outside |= bounds.lower < target.min
+        if target.max < src.max:
+            outside |= bounds.upper > target.max
+        out = _top_if(outside & (bounds.lower != bounds.upper), out)
+        if d is not None:
+            return _with_discrete_enclosure(out, out.lower, out.upper, d.mask, d.source)
+        return out
+    return _copy_predicate_metadata(cast(x, **kwargs), x)
 
 
 def _hull2(x, y) -> Interval:
@@ -1336,10 +1249,9 @@ def _inclusion_log_p(x: Interval, accuracy=None) -> Interval:
 
 inclusion_registry[lax.log_p] = _inclusion_log_p
 
-def _inclusion_log1p_p(x: Interval, accuracy=None) -> Interval :
-    ol = jnp.where((x.lower < -1), -jnp.inf, jnp.log1p(x.lower))
-    ou = jnp.where((x.lower < -1), -jnp.inf, jnp.log1p(x.upper))
-    return Interval(ol, ou)
+def _inclusion_log1p_p(x: Interval, accuracy=None) -> Interval:
+    return _top_if(x.lower < -1, Interval(jnp.log1p(x.lower), jnp.log1p(x.upper)))
+
 
 inclusion_registry[lax.log1p_p] = _inclusion_log1p_p
 
@@ -1504,40 +1416,13 @@ def _inclusion_atan2_p(y: Interval, x: Interval) -> Interval:
     x = interval(x)
 
     yl, yu, xl, xu = jnp.broadcast_arrays(y.lower, y.upper, x.lower, x.upper)
-    out_shape = yl.shape
-
-    def _atan2_elem(yl, yu, xl, xu):
-        corners = jnp.array([
-            lax.atan2(yl, xl),
-            lax.atan2(yl, xu),
-            lax.atan2(yu, xl),
-            lax.atan2(yu, xu),
-        ])
-
-        # If the x-interval contains 0, atan2 can jump across quadrants / branch cut.
-        # Use a conservative enclosure.
-        x_crosses_zero = jnp.logical_and(xl <= 0, xu >= 0)
-
-        # Also be conservative if both x and y intervals contain 0.
-        y_crosses_zero = jnp.logical_and(yl <= 0, yu >= 0)
-        ambiguous = jnp.logical_and(x_crosses_zero, y_crosses_zero)
-
-        lower = jnp.where(
-            jnp.logical_or(x_crosses_zero, ambiguous),
-            -jnp.pi,
-            jnp.min(corners),
-        )
-        upper = jnp.where(
-            jnp.logical_or(x_crosses_zero, ambiguous),
-            jnp.pi,
-            jnp.max(corners),
-        )
-        return lower, upper
-
-    ol, ou = jax.vmap(_atan2_elem)(
-        yl.reshape(-1), yu.reshape(-1), xl.reshape(-1), xu.reshape(-1)
-    )
-    return Interval(ol.reshape(out_shape), ou.reshape(out_shape))
+    corners = jnp.stack([lax.atan2(a, b) for a in (yl, yu) for b in (xl, xu)])
+    # Include both signed zeros on the negative real axis. Keep the old
+    # full angular range when x spans zero, including the origin.
+    wide = (xl <= 0) & ((xu >= 0) | ((yl <= 0) & (yu >= 0)))
+    limit = jnp.nextafter(jnp.asarray(jnp.pi, dtype=corners.dtype), jnp.inf)
+    return Interval(jnp.where(wide, -limit, corners.min(axis=0)),
+                    jnp.where(wide, limit, corners.max(axis=0)))
 
 
 inclusion_registry[lax.atan2_p] = _inclusion_atan2_p

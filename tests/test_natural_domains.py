@@ -53,3 +53,47 @@ def test_domain_crossing_only_widens_affected_coordinates(function):
     x = natif(function)(interval(jnp.array([-1., 1.]), jnp.array([1., 1.])))
     assert (x.lower[0], x.upper[0]) == (-jnp.inf, jnp.inf)
     assert x.lower[1] == x.upper[1] == function(1.)
+
+
+@pytest.mark.parametrize("function, lo, hi, witness", [
+    (jnp.log1p, -2., 0., -.5),
+    (lambda y: jnp.arctan2(y, -1.), -1., 1., 0.),
+    (lambda y: jnp.arctan2(y, -1.), 0., 1., -0.),
+    (lambda x: x.astype(bool), -1., 1., 0.),
+    (lambda x: x.astype(bool), -1, 1, 0),
+    (lambda x: x.astype(jnp.uint8), -1, 256, 123),
+])
+def test_interior_value(function, lo, hi, witness):
+    bound = natif(function)(interval(jnp.asarray(lo), jnp.asarray(hi)))
+    assert bound.lower <= function(jnp.asarray(witness)) <= bound.upper
+
+
+@pytest.mark.parametrize("access", [
+    lambda t, i: t[i],
+    lambda t, i: t[i[None]],
+    lambda t, i: t.at[i].set(2.),
+    lambda t, i: t.at[i].add(2.),
+    lambda t, i: t.at[i].max(2.),
+    lambda t, i: t.at[i].min(-2.),
+])
+def test_unresolved_address_refused(access):
+    # Both endpoint reads give 0, but index 1 reads 1. Writes to it also
+    # escape a pair of updates at indices 0 and 2.
+    table = jnp.array([0., 1., 0.])
+    with pytest.raises(NotImplementedError, match="index|indices"):
+        natif(lambda x: access(table, x.astype(jnp.int32)))(interval(0., 2.))
+
+
+def test_live_choice_with_uncertain_offset_widens():
+    def read(scores, offset):
+        return jnp.array([0., 1., 0.])[jnp.argmin(scores) + offset]
+
+    scores = interval(jnp.array([0., 1.]), jnp.array([0., 2.]))
+    result = natif(read)(scores, interval(jnp.int32(0), jnp.int32(2)))
+    assert result.lower <= 1. <= result.upper
+
+
+def test_in_range_integer_conversion_preserves_endpoints():
+    x = interval(jnp.int32(-2), jnp.int32(7))
+    result = natif(lambda i: i.astype(jnp.int8))(x)
+    assert (result.lower, result.upper) == (-2, 7)

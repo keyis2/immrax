@@ -1,0 +1,180 @@
+diff --git a/immrax/inclusion/_jaxpr.py b/immrax/inclusion/_jaxpr.py
+new file mode 100644
+index 0000000..014ca99
+--- /dev/null
++++ b/immrax/inclusion/_jaxpr.py
+@@ -0,0 +1,22 @@
++"""Control flow shared by the inclusion interpreters."""
++
++from jax.extend.core import ClosedJaxpr, Literal
++
++
++def unpack(program):
++    """Closed constants bind constvars, never the first few invars."""
++    if isinstance(program, ClosedJaxpr):
++        return program.jaxpr, program.consts
++    return program, []
++
++
++def live_equations(jaxpr):
++    """Backward slice including effects and their inputs, in program order."""
++    live = {v for v in jaxpr.outvars if not isinstance(v, Literal)}
++    kept = []
++    for equation in reversed(jaxpr.eqns):
++        if equation.effects or any(v in live for v in equation.outvars):
++            kept.append(equation)
++            live.update(v for v in equation.invars if not isinstance(v, Literal))
++    kept.reverse()
++    return kept
+diff --git a/immrax/inclusion/nif.py b/immrax/inclusion/nif.py
+index 26fc926..d67afad 100644
+--- a/immrax/inclusion/nif.py
++++ b/immrax/inclusion/nif.py
+@@ -20,6 +20,8 @@ from jax._src.util import safe_map
+ from jax.extend.core import Primitive
+ from jax._src.lax import linalg as LA
+ 
++from ._jaxpr import unpack
++
+ # TODO: import only necessary things
+ from immrax.inclusion.interval import Interval, interval
+ from functools import partial
+@@ -501,25 +503,15 @@ inclusion_registry[lax.gather_p] = _inclusion_gather_p
+ inclusion_registry[lax.scatter_p] = _inclusion_scatter_p
+ 
+ def _inclusion_pjit_p(*args, **bind_params) -> Interval:
+-    """For now, this ignores a pjit_p and returns the evaluation of the jaxpr."""
+-    # TODO: Do we need to implement consts here?
+-    bind_jaxpr = bind_params.pop("jaxpr")
+-    if isinstance(bind_jaxpr, jax.extend.core.ClosedJaxpr):
+-        bind_jaxpr = bind_jaxpr.jaxpr
+-    return natif_jaxpr(bind_jaxpr, [], *args)
++    """Interpret the nested program with its own closed constants."""
++    return natif_jaxpr(*unpack(bind_params["jaxpr"]), *args)
+ 
+ 
+ inclusion_registry[jax._src.pjit.jit_p] = _inclusion_pjit_p
+ 
+ 
+ def _inclusion_scan_p(*args, **bind_params):
+-    bind_jaxpr = bind_params["jaxpr"]
+-    if isinstance(bind_jaxpr, jax.extend.core.ClosedJaxpr):
+-        consts = list(bind_jaxpr.consts)
+-        bind_jaxpr = bind_jaxpr.jaxpr
+-    else:
+-        consts = []
+-
++    bind_jaxpr, consts = unpack(bind_params["jaxpr"])
+     num_consts = bind_params["num_consts"]
+     num_carry = bind_params["num_carry"]
+     length = bind_params["length"]
+@@ -531,10 +523,6 @@ def _inclusion_scan_p(*args, **bind_params):
+     carry = list(args[num_consts:num_consts + num_carry])
+     xs = list(args[num_consts + num_carry:])
+ 
+-    # If jaxpr came as ClosedJaxpr, prefer its embedded consts unless empty.
+-    if len(consts) == 0:
+-        consts = scan_consts
+-
+     def _slice_x(x, i):
+         if isinstance(x, Interval):
+             return Interval(x.lower[i], x.upper[i])
+@@ -558,9 +546,9 @@ def _inclusion_scan_p(*args, **bind_params):
+ 
+     for i in indices:
+         x_t = [_slice_x(x, i) for x in xs]
+-        invals = [*consts, *carry, *x_t]
++        invals = [*scan_consts, *carry, *x_t]
+ 
+-        outvals = list(natif_jaxpr(bind_jaxpr, [], *invals))
++        outvals = list(natif_jaxpr(bind_jaxpr, consts, *invals))
+ 
+         new_carry = outvals[:num_carry]
+         y_t = outvals[num_carry:]
+diff --git a/immrax/inclusion/paired_quadratic_transform.py b/immrax/inclusion/paired_quadratic_transform.py
+index 26ef8b6..d6e0473 100644
+--- a/immrax/inclusion/paired_quadratic_transform.py
++++ b/immrax/inclusion/paired_quadratic_transform.py
+@@ -27,6 +27,7 @@ import jax.numpy as jnp
+ from jax import lax
+ from jax.extend.core import Literal, primitives
+ 
++from ._jaxpr import live_equations
+ from .interval import Interval
+ from .paired_quadratic import (
+     PairedQuadratic,
+@@ -389,20 +390,10 @@ def pair_jaxpr(jaxpr, consts, *args, registry=None, source_size=None) -> list[An
+             return pair_from_interval(value, source_size)
+         return value
+ 
+-    live = {v for v in jaxpr.outvars if not isinstance(v, Literal)}
+-    live_equations = set()
+-    for index in range(len(jaxpr.eqns) - 1, -1, -1):
+-        equation = jaxpr.eqns[index]
+-        if equation.effects or any(v in live for v in equation.outvars):
+-            live_equations.add(index)
+-            live.update(v for v in equation.invars if not isinstance(v, Literal))
+-
+     env = dict(zip(jaxpr.constvars, consts))
+     env.update(zip(jaxpr.invars, args))
+     read = lambda v: v.val if isinstance(v, Literal) else env[v]
+-    for index, equation in enumerate(jaxpr.eqns):
+-        if index not in live_equations:
+-            continue
++    for equation in live_equations(jaxpr):
+         inputs = [read(v) for v in equation.invars]
+         if any(_is_abstract(value) for value in inputs):
+             if equation.primitive is primitives.jit_p:
+diff --git a/immrax/inclusion/taylor.py b/immrax/inclusion/taylor.py
+index 2ca837f..676cd1b 100644
+--- a/immrax/inclusion/taylor.py
++++ b/immrax/inclusion/taylor.py
+@@ -50,6 +50,7 @@ from jax._src import ad_util
+ from jax._src.core import Literal
+ from jax.tree_util import register_pytree_node_class
+ 
++from ._jaxpr import live_equations
+ from .interval import Interval
+ 
+ 
+@@ -1436,29 +1437,6 @@ def interpret_inclusion_jaxpr(
+ 
+     env = {}
+ 
+-    # ``filter_make_jaxpr`` can retain equations whose values are not used by
+-    # the requested outputs.  In particular, MuJoDiCo's context construction
+-    # contains a source-dependent Cholesky factor that is irrelevant to the
+-    # predictor residual.  Do the same output liveness pruning used by the
+-    # operation audit so unsupported primitives in dead subgraphs are not
+-    # interpreted as requirements of the transformed function.
+-    live_variables = {
+-        variable for variable in jaxpr.outvars if not isinstance(variable, Literal)
+-    }
+-    live_equations = set()
+-    for index in range(len(jaxpr.eqns) - 1, -1, -1):
+-        equation = jaxpr.eqns[index]
+-        output_is_live = any(
+-            variable in live_variables for variable in equation.outvars
+-        )
+-        if output_is_live or equation.effects:
+-            live_equations.add(index)
+-            live_variables.update(
+-                variable
+-                for variable in equation.invars
+-                if not isinstance(variable, Literal)
+-            )
+-
+     def read(variable):
+         return variable.val if isinstance(variable, Literal) else env[variable]
+ 
+@@ -1469,9 +1447,7 @@ def interpret_inclusion_jaxpr(
+         write(variable, value)
+     for variable, value in zip(jaxpr.invars, args):
+         write(variable, value)
+-    for index, equation in enumerate(jaxpr.eqns):
+-        if index not in live_equations:
+-            continue
++    for equation in live_equations(jaxpr):
+         subfuns, bind_params = equation.primitive.get_bind_params(equation.params)
+         inputs = [read(variable) for variable in equation.invars]
+         if any(is_abstract(value) for value in inputs):

@@ -898,7 +898,20 @@ def _inclusion_not_p(x) -> Interval:
 
 
 def _inclusion_convert_element_type_p(x, **kwargs) -> Interval:
+    """Keep enumerated index choices through JAX's scatter index cast.
+
+    Each feasible point index maps to its cast value, so taking the hull
+    *after* the cast includes every choice even for a narrowing conversion.
+    Casting just the two hull endpoints loses interior destinations.
+    """
     out = _make_inclusion_passthrough_p(lax.convert_element_type_p)(x, **kwargs)
+    choices = _discrete_enclosure(x)
+    if (choices is not None and jnp.issubdtype(x.dtype, jnp.integer)
+            and jnp.issubdtype(out.dtype, jnp.integer)):
+        cast = lambda v: lax.convert_element_type_p.bind(v, **kwargs)
+        return _with_discrete_enclosure(
+            out, cast(choices.lower), cast(choices.upper), choices.mask, choices.source
+        )
     if isinstance(x, Interval):
         out = _copy_predicate_metadata(out, x)
     return out

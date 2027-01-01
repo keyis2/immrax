@@ -157,3 +157,15 @@ def test_argmin_select_inclusion_jit_and_vmap_preserve_atom():
     for bounds in (natural, taylor_range(taylor)):
         assert bounds.shape == (2, 8)
         assert np.all(np.asarray(bounds.lower) <= np.asarray(bounds.upper))
+
+
+def test_index_cast_keeps_every_scatter_destination():
+    def place(scores):
+        index = jnp.argmin(scores).astype(jnp.int32)
+        return jnp.zeros(3).at[index].set(1.0)
+
+    box = irx.interval(jnp.zeros(3), jnp.ones(3))
+    result = irx.natif(place)(box)
+    for sample in -jnp.eye(3):
+        value = place(sample)
+        assert jnp.all((result.lower <= value) & (value <= result.upper))

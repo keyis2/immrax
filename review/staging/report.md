@@ -1,5 +1,25 @@
 # Recurrence and inner-call review
 
+**Accept independently** the natural nested-jit constant fix, the split of closed constants and scan operands, and shared live_equations. Keep the rolled path for stable, pytree-complete recurrences and reuse for pure calls under trusted built-ins.
+
+**Hold both commits as a whole.** Fix the exhausted tail and mixed-output join before enabling general scan replacement. Gate repeated_calls on trusted rules or explicit staging compatibility. Custom rules otherwise need the direct recursive path. Neither change needs the other. This review excludes unrelated candidate arithmetic.
+
+## End check
+
+Candidate `b3df6cd736d74fdab583c87b74ebcc68369287f0` and bad2e4b each failed 11/35. With helper `22f3c211be89cd06622896623f6aa0710ffb8022` both passed 35/35. The candidate was read from an isolated Git archive. Only the fresh CLI process substitutes helpers.
+
+Run `python -m review.staging.regression` from the root. Add `--fixed` for the correction or `--bench` for the 30-step measurement, or combine both. CPU, JAX/jaxlib 0.8.1, Equinox 0.13.8, FP64. Each cell gives one cold **trace in seconds / recursive equations** from `benchmarks.mujodico.measure`. Times exclude compilation and vary. The old benchmark expands the model loops explicitly.
+
+| Revision | Natural | Taylor | Paired |
+|---|---:|---:|---:|
+| 402e6c9 | 0.01705 / 244 | 0.07742 / 1012 | 0.09805 / 1328 |
+| 31c9d27 | 0.00636 / 11 | 0.02176 / 112 | 0.02399 / 167 |
+| bad2e4b | 0.00556 / 11 | 0.02135 / 105 | 0.02302 / 153 |
+| b3df6cd | 0.00554 / 11 | 0.02064 / 105 | 0.02206 / 153 |
+| b3df6cd + helper | 0.00536 / 11 | 0.02066 / 105 | 0.02320 / 153 |
+
+For every row the maximum widths at [1,0] ± 0.001 were **0.00109096863876** natural and **0.00109096863877** Taylor and paired at benchmark precision. Center and endpoint checks passed unchanged. This workload isolates scan size and does not establish a repeated-call speedup.
+
 ## Invariants
 
 Scan change `31c9d2766f2bf97e1f8c7e0fa817aab853055686` against `402e6c934e83a57cd94d3f9242c55892403123c0`.
@@ -15,78 +35,18 @@ Call change `bad2e4b8dea80829f2a7540b314bf71d44407f2e` against `03646dda4a09d5bf
 | Recurrence | Point carries can gain uncertainty over several steps. | Peel changing trees in execution order. Preserve carry and infer empty stacks at zero. Align reverse ys by input index. Check shapes, dtypes and weak scalar promotion separately from tree equality. |
 | Representation | Python rules can inspect extra attributes. | Interval endpoints, Taylor coefficients/remainder and paired coefficients/validity are leaves. Natural discrete choices and predicate domains with source identity are outside the tree. Scan checks _discrete_enclosure and _true_domain on carries only. Neither generic tree operations nor jit promise to transport arbitrary attributes. |
 
-## Scan probes
+## Failures and controls
 
-Run `python -m review.staging.regression` with FP64 (set in the entry point).
-A nested two-leaf carry starts at weak scalars 0 and 1. Two captured inputs
-are scan constants. The first leaf gains uncertainty immediately, the second
-one step later. Compare all nonempty outputs leaf-for-leaf with Python steps
-and check four concrete inputs, including a mixed corner, with exact dyadic
-arithmetic. At zero check the unchanged state and both empty stack shapes.
-A separate nested jit captures two arrays in its closed jaxpr.
+The recurrence starts with a nested carry of weak scalars 0 and 1. Two inputs are scan constants. The leaves gain uncertainty on successive steps. Compare nonempty outputs leaf-for-leaf to explicit Python steps and check four concrete samples including a mixed corner, using exact dyadic arithmetic. Zero checks unchanged state and two empty stack shapes. A separate jit closes over two arrays.
 
-* 402e6c9 failed 16/21. Natural failed closed constants and empty outputs
-  (safe_map arity) and both mixed stacks. All twelve model scans were unsupported.
-* bad2e4b passed 17/21 including all natural cases, both constants tests,
-  zero, one, reverse and no-xs. Emitting the old first carry as a y mixes
-  a point with later models. Both Taylor and paired fail forward (stack
-  TypeError) and reverse (tree mismatch ValueError). The shared join promotes
-  only Interval. This is incomplete new support, not a loss of old model support.
+* **Six mixed stacks.** Returning the old carry as y mixes a point with later models. Taylor and paired fail forward (stack), reverse (tree mismatch) and with a single peeled row (concatenate). The last case starts with weak `0.` and float32 xs under FP64. JAX resolves the carry to strong float32 before interpretation. With the fix both outputs retain that dtype. The original join lifts only Interval. Model scans were unsupported at 402e6c9. Natural then failed both lag directions, empty ys and closed jit constants. Those natural cases now pass, as do zero, one, no-xs and ordinary reverse across all three.
+* **Three extra rule lookups.** One no-xs step from point zero returning `(c+x, erf(c))` worked in natural at 402e6c9. At 31c9d27 all three trace a fictitious empty tail after peeling the only step and reject abstract erf. Two steps really require it and still fail as expected.
+* **Two lost certificates.** In `check_metadata`, let `inner = jax.jit(lax.neg)` and return `stop_gradient(inner(x))` and the same expression at x+2. A registered neg attaches a certificate to its fresh result. One call passes. Two lose it at the new jit boundary, triggering the Taylor consumer assertion and changing paired validity from true to false. Both pass at 03646dd. This regresses eager custom rules. No unsound default result was observed.
+* **Controls.** At 03646dd and bad2e4b, alternating paired rules (accept, reject, accept) see fresh values. Repeated sqrt on mixed negative/positive inputs then a positive shift matches single calls for Taylor finite/top and paired valid, finite and ordered masks. Dead erf is skipped and live abstract erf rejected by name. Natural predicate multiplication retains [0,2] from [-1,2].
 
-## Pure inner calls and guards
+## Why the correction works
 
-* At 03646dd and bad2e4b the same two live jit sites see fresh data and
-  alternating local paired stop_gradient rules (accept, reject, accept).
-  The validity leaf and both constants match. Repeated sqrt on a mixed
-  positive/negative box then on a positive shift agrees with single calls
-  for Taylor finite/top and paired valid, finite and ordered masks.
-  Both transforms skip dead erf and reject live abstract erf by name.
-  No evidence of a built-in guard bypass here.
-* Regression at bad2e4b against 03646dd, reproduced via public transforms
-  in `check_metadata`. Use `inner = jax.jit(lax.neg)`, return
-  `stop_gradient(inner(x))` and the same expression at x+2. A registered
-  neg attaches a certificate to its fresh result. The consuming rule
-  requires it. One call passes. Two lose the attribute at the new jit
-  boundary, triggering the Taylor assertion and changing paired validity
-  from true to false. Both pass on the parent. This is a custom-rule
-  compatibility failure, not a claim of an unsound default numeric result.
-  A user-supplied outer jit already requires pytree-visible data.
-* Separate regression at 31c9d27. One no-xs step from point zero returning
-  `(c+x, erf(c))` worked in natural at 402e6c9. After peeling the only
-  step, scan traces a fictitious zero-length tail with abstract c. All
-  three now reject erf. At length two it really is needed and all must
-  reject. This differs from a genuinely empty scan that must infer y shapes.
-  The full probes at 31c9d27 failed this case three times and the four
-  mixed model stacks, with both custom certificate probes passing.
-
-## Isolated correction
-
-Run `python -m review.staging.regression --fixed` in a fresh process. Only
-that process wires in `correction.py`. At bad2e4b all 35 checks pass,
-including natural mask multiplication ([-1,2] restricted to [0,2]) and
-a weak 0. entering a float32 accumulation under FP64. JAX resolves that
-point carry before interpretation. The emitted old carry and the final
-sum both retain strong float32 endpoints. Tree equality alone cannot
-establish dtype compatibility. Leave signature checks to lax.scan.
-
-* `scan` peels exactly one actual step on a tree change or recognized
-  carry metadata. The remaining slice excludes precisely the processed
-  indices. No residual trace after exhaustion. At genuine zero preserve
-  the input and infer only the empty outputs. Reverse only the peeled
-  rows and prepend the already index-aligned reverse tail.
-* `_join` embeds finite points as zero-slope, zero-curvature, zero-remainder
-  models or equal polynomial endpoints over the same source dimension.
-  This preserves every point at every source, with no new uncertainty.
-  No conversion across model families. Incompatible mixtures fail closed.
-  The ordinary stable case uses one scan with no joining.
-* `trusted_calls` needs a snapshot of trusted built-ins before user
-  registration. Compare keys and rule identities, also for the registry
-  captured by the paired evaluator. With any change, return an empty
-  staging map so the original recursive path sees the actual objects
-  and current rules. This conservative fallback may cost trace time for
-  unrelated overrides. With defaults, a traced two-negation control still
-  has two staged interpreter sites (5 Taylor or 6 paired body equations).
-* Scope is the reported pure recurrences and eager public transforms.
-  No guarantee for arbitrary Python attributes inside staged scans, on
-  stacked values, or through outer JAX transformations. Put required
-  dynamic state in pytree leaves. No numerical tolerance changes.
+* Peel one real step per tree transition or recognized carry metadata. Slice off exactly those indices and stop after exhaustion. At genuine zero infer only the empty outputs. Reverse the peeled rows and prepend the index-aligned reverse tail. Stable carries use one scan without joining.
+* Embed finite points with zero higher coefficients and zero remainder or equal endpoints over the same sources. This represents the point exactly for every source. Reject incompatible families. Leave signature checks to lax.scan.
+* Snapshot trusted built-ins before user registration. Check registry keys and rule identities, including the captured paired registry. On any change supply an empty staging map so recursive dispatch preserves actual objects. Even unrelated overrides may cost trace time. Defaults still stage both negation sites (5 Taylor or 6 paired body equations each).
+* Scope covers these pure recurrences and eager transforms. Arbitrary attributes inside staged scans, on stacks or through an outer jit remain outside the guarantee. Required dynamic state belongs in pytree leaves.

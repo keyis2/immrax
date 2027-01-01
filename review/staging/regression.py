@@ -287,4 +287,10 @@ if __name__ == "__main__":
     jax.config.update("jax_enable_x64", True)
     if "--fixed" in sys.argv:
         install_review_helpers()
-    main()
+    if "--bench" in sys.argv:
+        from benchmarks.mujodico import CASES, measure, scan
+        print("transform,trace_s,compile_s,eqns,warm_s,max_width")
+        for transform in (natif, tmif, pqif):
+            print(transform.__name__, measure(scan, transform, CASES[scan]), sep=",")
+    else:
+        main()

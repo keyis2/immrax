@@ -129,9 +129,16 @@ def _make_inclusion_passthrough_p(primitive: Primitive) -> Callable[..., Interva
         getupper = lambda x: x.upper if isinstance(x, Interval) else x
         args_l = jax.tree_util.tree_map(getlower, args, is_leaf=isinterval)
         args_u = jax.tree_util.tree_map(getupper, args, is_leaf=isinterval)
-        return Interval(
-            primitive.bind(*args_l, **kwargs), primitive.bind(*args_u, **kwargs)
-        )
+        out = Interval(primitive.bind(*args_l, **kwargs), primitive.bind(*args_u, **kwargs))
+        # Data order says nothing about index order. Outside the enumerated
+        # arg-extrema paths, two different destinations can miss any interior
+        # value. Endpoint propagation is justified only for fixed indices.
+        if primitive is lax.dynamic_slice_p:
+            return _guard_indices(out, args[1:])
+        if primitive in (lax.gather_p, lax.scatter_p, lax.scatter_add_p,
+                         lax.scatter_min_p, lax.scatter_max_p):
+            return _guard_indices(out, args[1:2])
+        return out
 
     return _inclusion_p
 
@@ -311,6 +318,13 @@ def _inclusion_broadcast_in_dim_p(x, **kwargs):
     )
 
 
+def _guard_indices(out, indices):
+    for index in indices:
+        if isinstance(index, Interval):
+            out = _top_if(jnp.any(index.lower != index.upper), out)
+    return out
+
+
 def _inclusion_dynamic_slice_p(operand, *start_indices, **kwargs):
     """Hull slices over the finite index choices retained by argmin/argmax."""
     operand = interval(operand)
@@ -349,7 +363,9 @@ def _inclusion_dynamic_slice_p(operand, *start_indices, **kwargs):
     upper = jnp.moveaxis(jnp.stack(scenario_uppers), 0, -1)
     mask = jnp.broadcast_to(discrete.mask, lower.shape)
     out = Interval(lower[..., 0], upper[..., 0])
-    return _with_discrete_enclosure(out, lower, upper, mask, discrete.source)
+    out = _with_discrete_enclosure(out, lower, upper, mask, discrete.source)
+    return _guard_indices(out, [v for i, v in enumerate(start_indices)
+                                if i != uncertain_position])
 
 
 def _inclusion_gather_p(operand, start_indices, **kwargs):

@@ -56,3 +56,14 @@ def test_one_source_interior_extrema_and_linear_case():
 def test_interior_and_partial_domains(function, lo, hi, point):
     box = natif(function)(Interval(jnp.array(lo), jnp.array(hi)))
     assert box.lower <= function(jnp.array(point)) <= box.upper
+
+
+@pytest.mark.parametrize("function", [
+    lambda i: jnp.array([0., 1., 0.])[i],
+    lambda i: jnp.zeros(3).at[i].set(1.),
+    lambda i: jnp.zeros(3).at[i].add(1.),
+])
+def test_untracked_indices_include_interior_destinations(function):
+    actual = natif(function)(Interval(jnp.array(0), jnp.array(2)))
+    for i in range(3):
+        assert jnp.all((actual.lower <= function(i)) & (function(i) <= actual.upper))
